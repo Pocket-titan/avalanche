@@ -21,11 +21,14 @@ const _: () = assert!(size_of::<ViewUniforms>() == 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorMode {
+    /// White snow; layer colours only on the box's cut faces (3D). In 2D, same as `Layers`.
     #[default]
-    Layers = 0,
+    Natural = 0,
     Speed = 1,
     /// Red = softened (damaged), blue = compacted (hardened).
     Softening = 2,
+    /// Every particle coloured by its layer.
+    Layers = 3,
 }
 
 /// Orthographic 2D camera that fits the simulation domain into the viewport.

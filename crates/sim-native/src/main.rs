@@ -66,7 +66,7 @@ impl ApplicationHandler for App {
             last: now,
             title_timer: now,
             frames_since_title: 0,
-            color_mode: ColorMode::Layers,
+            color_mode: ColorMode::Natural,
             cursor: [0.0; 2],
             cutting: false,
             orbiting: false,
@@ -95,9 +95,10 @@ impl ApplicationHandler for App {
                 "r" => s.sim.reset(),
                 "c" => {
                     s.color_mode = match s.color_mode {
+                        ColorMode::Natural => ColorMode::Layers,
                         ColorMode::Layers => ColorMode::Speed,
                         ColorMode::Speed => ColorMode::Softening,
-                        ColorMode::Softening => ColorMode::Layers,
+                        ColorMode::Softening => ColorMode::Natural,
                     };
                     s.sim.set_color_mode(s.color_mode);
                 }

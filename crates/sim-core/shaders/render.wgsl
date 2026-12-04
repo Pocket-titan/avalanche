@@ -5,7 +5,7 @@ struct View {
     extent: vec2<f32>,      // world size of the screen
     resolution: vec2<f32>,
     point_size: f32,        // particle sprite diameter (m)
-    color_mode: u32,        // 0 = layers, 1 = speed, 2 = softening
+    color_mode: u32,        // 0 = natural (= layers in 2D), 1 = speed, 2 = softening, 3 = layers
     terrain: Terrain,
     domain: vec2<f32>,
     _pad: vec2<f32>,

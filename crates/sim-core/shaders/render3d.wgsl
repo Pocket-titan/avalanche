@@ -14,7 +14,7 @@ struct View3 {
     look_at: vec3<f32>,
     point_size: f32,          // particle sprite diameter (m)
     right_s: vec3<f32>,       // camera right / half-width   (world → NDC x)
-    color_mode: u32,          // 0 layers, 1 speed, 2 damage
+    color_mode: u32,          // 0 natural, 1 speed, 2 damage, 3 layers
     up_s: vec3<f32>,          // camera up / half-height     (world → NDC y)
     terrain_step: f32,
     depth_s: vec3<f32>,       // eye / (4·radius)            (world → depth)
@@ -105,7 +105,7 @@ fn shade_ground(albedo: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     let vis = sun_visibility(p, n);
     let sun = max(dot(n, view.light), 0.0) * vis;
     let sky = 0.5 + 0.5 * n.y;
-    return tonemap(albedo * (SUN * 2.0 * sun + SKY * 0.7 * sky));
+    return tonemap(albedo * (SUN * 2.2 * sun + SKY * 0.9 * sky));
 }
 
 // ---- fullscreen + sky ---------------------------------------------------------------
@@ -157,9 +157,75 @@ fn terrain_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
     return out;
 }
 
+// ---- procedural soil ----------------------------------------------------------------
+
+fn hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn value_noise(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = hash31(i);
+    let n100 = hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = hash31(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = hash31(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = hash31(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = hash31(i + vec3<f32>(1.0, 1.0, 1.0));
+    return mix(
+        mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+        mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+        u.z,
+    );
+}
+
+/// Fractal noise whose octaves fade out once they are finer than ~2 pixels (`footprint` = world
+/// size of a pixel), so the pattern never aliases into bands or moiré.
+fn fbm(p: vec3<f32>, footprint: f32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var freq = 1.0;
+    var norm = 0.0;
+    for (var o = 0; o < 6; o++) {
+        let fade = clamp(1.5 - footprint * freq * 2.0, 0.0, 1.0);
+        sum += amp * fade * (value_noise(p * freq) - 0.5);
+        norm += amp;
+        amp *= 0.55;
+        freq *= 2.1;
+    }
+    return sum / norm;
+}
+
+/// Dark, damp mountain soil: mottled mud tones, fine grit and the odd pale pebble.
+/// `depth` = metres below the ground surface (0 at the surface).
+fn soil_albedo(p: vec3<f32>, depth: f32, footprint: f32) -> vec3<f32> {
+    let mottle = fbm(p * 0.6, footprint * 0.6);            // large patches
+    let grit = fbm(p * 9.0 + 17.0, footprint * 9.0);        // fine grain
+    let mud = vec3<f32>(0.075, 0.058, 0.045);
+    let peat = vec3<f32>(0.045, 0.038, 0.034);
+    let clay = vec3<f32>(0.11, 0.085, 0.062);
+    var c = mix(mud, clay, smoothstep(-0.15, 0.25, mottle));
+    c = mix(c, peat, smoothstep(0.1, 0.4, -mottle) * 0.7);
+    c *= 1.0 + 0.55 * grit;
+    // Sparse pebbles, only where they are at least a few pixels big.
+    let pebble = value_noise(p * 4.0 + 3.7);
+    let pebble_vis = clamp(2.0 - footprint * 4.0 * 3.0, 0.0, 1.0);
+    c = mix(c, vec3<f32>(0.15, 0.14, 0.13), smoothstep(0.9, 0.93, pebble) * pebble_vis);
+    // Damp and dark just below the surface, slightly drier and lighter deeper down.
+    c *= mix(0.75, 1.1, smoothstep(0.0, 3.0, depth));
+    return c;
+}
+
 @fragment
 fn terrain_fs(in: SurfOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(shade_ground(vec3<f32>(0.30, 0.27, 0.24), normalize(in.normal), in.world), 1.0);
+    let footprint = length(fwidth(in.world));
+    let albedo = soil_albedo(in.world, 0.0, footprint);
+    return vec4<f32>(shade_ground(albedo, normalize(in.normal), in.world), 1.0);
 }
 
 fn wall_vertex(vi: u32, n: ptr<function, vec3<f32>>) -> vec3<f32> {
@@ -197,14 +263,10 @@ fn wall_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
 
 @fragment
 fn wall_fs(in: SurfOut) -> @location(0) vec4<f32> {
-    // Soil strata, faded out as the stripes approach pixel size (prevents moiré).
-    let phase = in.world.y * 2.2 + 0.4 * sin(in.world.x * 0.7 + in.world.z * 0.9);
-    let aa = clamp(1.0 - fwidth(phase) / 1.5, 0.0, 1.0);
-    let strata = 0.5 + 0.5 * aa * sin(phase);
-    // Darker towards the bottom of the box: reads as depth in the cutaway.
-    let depth_tint = mix(0.6, 1.0, clamp(in.world.y / 6.0, 0.0, 1.0));
-    let base = mix(vec3<f32>(0.24, 0.19, 0.15), vec3<f32>(0.36, 0.30, 0.24), strata) * depth_tint;
-    return vec4<f32>(shade_ground(base, in.normal, in.world), 1.0);
+    let footprint = length(fwidth(in.world));
+    let depth = t3_height(view.terrain, in.world.x, in.world.z) - in.world.y;
+    let albedo = soil_albedo(in.world, depth, footprint);
+    return vec4<f32>(shade_ground(albedo, in.normal, in.world), 1.0);
 }
 
 // ---- shadow pass (depth only, from the sun) ---------------------------------------------
@@ -258,8 +320,16 @@ fn particle_albedo(p: Particle3) -> vec3<f32> {
             let c = mix(base, vec3<f32>(0.15, 0.35, 0.9), compaction);
             return mix(c, vec3<f32>(0.9, 0.12, 0.08), p.damage);
         }
-        default: {
+        case 3u: {
             return material_color(materials[p.material]);
+        }
+        default: {
+            // Natural: white snow, with the layer colours only on the box's cut faces, like a
+            // cutaway section. The exposed bed after a release stays snow-coloured.
+            let wall = min(min(p.x.x, view.domain.x - p.x.x), min(p.x.z, view.domain.z - p.x.z));
+            let snow = vec3<f32>(0.96, 0.97, 0.99);
+            // Particles stop 2–3 cells short of the walls (0.56–0.75 m at dx 0.25): colour that band.
+            return mix(material_color(materials[p.material]), snow, smoothstep(0.85, 1.05, wall));
         }
     }
 }
@@ -396,6 +466,34 @@ fn hash3(p: vec3<f32>) -> f32 {
     return fract((r.x + r.y) * r.z);
 }
 
+const AO_DIRS = array<vec2<f32>, 12>(
+    vec2<f32>(1.0, 0.0), vec2<f32>(0.866, 0.5), vec2<f32>(0.5, 0.866), vec2<f32>(0.0, 1.0),
+    vec2<f32>(-0.5, 0.866), vec2<f32>(-0.866, 0.5), vec2<f32>(-1.0, 0.0), vec2<f32>(-0.866, -0.5),
+    vec2<f32>(-0.5, -0.866), vec2<f32>(0.0, -1.0), vec2<f32>(0.5, -0.866), vec2<f32>(0.866, -0.5),
+);
+
+/// Screen-space ambient occlusion from the smoothed snow depth: neighbours that stick out towards
+/// the eye (e.g. a crown wall or block above a crack) occlude. 1 = open, 0 = fully occluded.
+fn snow_ao(coord: vec2<i32>, e: f32) -> f32 {
+    let radius_world = 0.7;
+    let radius_px = clamp(radius_world * view.px_per_m, 3.0, 48.0);
+    // Rotate the sample ring per pixel (interleaved) to trade banding for fine noise.
+    let jitter = hash31(vec3<f32>(f32(coord.x), f32(coord.y), 1.0)) * 0.5 + 0.5;
+    var occ = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let r = radius_px * (0.35 + 0.65 * fract(jitter + f32(i) * 0.37));
+        let c = coord + vec2<i32>(AO_DIRS[i] * r);
+        let ei = smooth_depth(c);
+        if !is_snow(ei) {
+            continue;
+        }
+        let dz = ei - e;
+        // Occluders closer to the eye, ignoring far-away ones (range check).
+        occ += smoothstep(0.03, 0.25, dz) * (1.0 - smoothstep(0.8, 1.6, dz));
+    }
+    return 1.0 - 0.85 * occ / 12.0;
+}
+
 @fragment
 fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(in.pos.xy);
@@ -404,8 +502,11 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     }
     let e = smooth_depth(coord);
     let p = surface_point(coord, e);
-    let n = surface_normal(coord, e);
-    let albedo = textureLoad(tex_albedo, coord, 0).rgb;
+    // Fine grain: a little world-space noise on the normal and the albedo.
+    let grain = vec3<f32>(value_noise(p * 14.0), value_noise(p * 14.0 + 11.0), value_noise(p * 14.0 + 23.0)) - 0.5;
+    let n = normalize(surface_normal(coord, e) + grain * 0.12);
+    let albedo = textureLoad(tex_albedo, coord, 0).rgb * (1.0 - 0.04 * value_noise(p * 6.0));
+    let ao = snow_ao(coord, e);
 
     let vis = sun_visibility(p, n);
     let ndl = dot(n, view.light);
@@ -415,8 +516,9 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     // Shadowed snow is lit by the blue sky and glows slightly blue from scattering.
     let sky = SKY * (0.55 + 0.45 * n.y);
     let scatter = vec3<f32>(0.70, 0.82, 1.0) * 0.18 * (1.0 - vis * max(ndl, 0.0));
-    // Kept below tone-curve saturation so the surface relief stays visible.
-    var c = albedo * (SUN * 1.35 * diffuse + sky * 0.6 + scatter);
+    // Soft, sky-dominated light; AO darkens the sky term fully and the sun a little, which is
+    // what gives cracks, block gaps and the crown their depth.
+    var c = albedo * (SUN * 1.15 * diffuse * mix(0.6, 1.0, ao) + sky * 0.85 * ao + scatter * ao);
 
     // Broad soft highlight + sparse sparkle glints (ice crystals catching the sun).
     let h = normalize(view.light + view.eye);

@@ -574,9 +574,10 @@ impl Renderer3 {
             light,
             px_per_m: size[1] as f32 / (2.0 * cam.half_height),
             light_right_s: scale(lr, 1.0 / light_r),
-            blur_world: 2.5 * spacing,
+            blur_world: 2.6 * spacing,
             light_up_s: scale(lu, 1.0 / light_r),
-            depth_sigma: 0.25,
+            // Smooths particle-scale bumps but stops at fracture steps (crown, block edges).
+            depth_sigma: 0.2,
             light_depth_s: scale(light, 1.0 / (2.0 * light_r)),
             powder_speed: 1.5,
             light_center: [0.5 * d[0], 0.5 * d[1], 0.5 * d[2]],

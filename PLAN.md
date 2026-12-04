@@ -277,6 +277,18 @@ Lighting fixes (after user feedback: "super long shadows on small particles"):
   ~70% of the visible sprite size, and shadows use a 12-tap Poisson disc (~6 cm), so specks
   only darken partially.
 
+Snow look pass (reference: EPFL slab-avalanche render; diorama box kept):
+- **Natural** colour mode (default): white snow; layer colours only in a band at the box walls,
+  so the cut faces read as a cutaway section and an exposed bed stays snow-coloured.
+  "Layers" colours every particle.
+- Screen-space ambient occlusion from the smoothed snow depth (12-tap ring, 0.7 m): gives the
+  crown, cracks, block gaps and the toe pile their depth.
+- Fine world-space grain on snow normals/albedo; softer, sky-dominated light.
+- Ground: procedural damp mountain soil (mottled mud/peat/clay, fine grit, sparse pebbles, damper
+  near the surface). All octaves fade with pixel footprint: no stripes, bands or moiré.
+- Not yet: crisp angular slab blocks and a localized release with flank cuts. Those need
+  finer resolution, a more brittle slab and a domain wider than the release.
+
 Follow-ups:
 - Render-scale option and half-resolution blur for integrated GPUs.
 - Airborne debris could cast a faint, translucent shadow (opacity/deep shadow map) instead of none.

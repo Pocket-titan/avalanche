@@ -213,13 +213,14 @@ impl Simulator {
         self.edit(|_| {}, |c| c.bowl = k.clamp(-0.05, 0.1));
     }
 
-    /// 0 = layers, 1 = speed, 2 = damage/compaction.
+    /// 0 = natural, 1 = speed, 2 = damage/compaction, 3 = layers.
     #[wasm_bindgen(js_name = setColorMode)]
     pub fn set_color_mode(&mut self, mode: u32) {
         self.inner.set_color_mode(match mode {
             1 => ColorMode::Speed,
             2 => ColorMode::Softening,
-            _ => ColorMode::Layers,
+            3 => ColorMode::Layers,
+            _ => ColorMode::Natural,
         });
     }
 

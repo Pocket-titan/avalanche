@@ -22,8 +22,10 @@ const _: () = assert!(size_of::<ViewUniforms>() == 64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorMode {
     #[default]
-    Snow = 0,
+    Layers = 0,
     Speed = 1,
+    /// Red = softened (damaged), blue = compacted (hardened).
+    Softening = 2,
 }
 
 /// Orthographic 2D camera that fits the simulation domain into the viewport.
@@ -38,11 +40,7 @@ impl Camera {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
         let margin = 1.04;
         let (w, h) = (domain[0] * margin, domain[1] * margin);
-        let extent = if w / h > aspect {
-            [w, w / aspect]
-        } else {
-            [h * aspect, h]
-        };
+        let extent = if w / h > aspect { [w, w / aspect] } else { [h * aspect, h] };
         let origin = [0.5 * (domain[0] - extent[0]), 0.5 * (domain[1] - extent[1])];
         Self { origin, extent }
     }
@@ -51,10 +49,7 @@ impl Camera {
     pub fn screen_to_world(&self, px: [f32; 2], width: u32, height: u32) -> [f32; 2] {
         let u = px[0] / width.max(1) as f32;
         let v = 1.0 - px[1] / height.max(1) as f32;
-        [
-            self.origin[0] + u * self.extent[0],
-            self.origin[1] + v * self.extent[1],
-        ]
+        [self.origin[0] + u * self.extent[0], self.origin[1] + v * self.extent[1]]
     }
 }
 
@@ -65,6 +60,19 @@ pub struct Renderer {
     background: wgpu::RenderPipeline,
     particles: wgpu::RenderPipeline,
     pub color_mode: ColorMode,
+}
+
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 impl Renderer {
@@ -88,25 +96,13 @@ impl Renderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                storage_entry(1),
+                storage_entry(2),
             ],
         });
         let bind_group = Self::make_bind_group(device, &layout, &uniforms, solver);
 
-        let module = shader::module(
-            device,
-            "render.wgsl",
-            include_str!("../shaders/render.wgsl"),
-        );
+        let module = shader::module(device, "render.wgsl", include_str!("../shaders/render.wgsl"));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("render"),
             bind_group_layouts: &[Some(&layout)],
@@ -156,14 +152,9 @@ impl Renderer {
             label: Some("render"),
             layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: solver.particles.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: solver.particles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: solver.materials.as_entire_binding() },
             ],
         })
     }
@@ -203,10 +194,7 @@ impl Renderer {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes,

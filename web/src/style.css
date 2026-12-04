@@ -45,3 +45,26 @@ button:hover { background: rgba(255, 255, 255, 0.14); }
   font-size: 15px; line-height: 1.5;
 }
 #error[hidden] { display: none; }
+
+.section { margin-top: 4px; font-weight: 600; color: #b8c6d8; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
+.section .hint { text-transform: none; font-weight: 400; letter-spacing: 0; }
+.hint { margin: 0; color: #7f8ea3; font-size: 12px; }
+
+#sim { cursor: crosshair; touch-action: none; }
+#brush-outline {
+  position: fixed; pointer-events: none; border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.85); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+}
+#brush-outline[hidden] { display: none; }
+
+#status {
+  top: 12px; left: 50%; transform: translateX(-50%);
+  min-width: 260px; text-align: center; transition: background 0.3s;
+}
+#status-title { font-weight: 600; font-size: 15px; }
+#status-detail { color: #9fb0c6; margin-top: 2px; }
+#status.avalanche { background: rgba(140, 30, 20, 0.8); }
+#status.cracking { background: rgba(130, 90, 20, 0.8); }
+#settle-bar { height: 3px; margin-top: 6px; background: rgba(255,255,255,0.1); border-radius: 2px; overflow: hidden; }
+#settle-fill { height: 100%; width: 0; background: #8fb6ff; }

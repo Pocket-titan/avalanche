@@ -1,6 +1,6 @@
 //! Scene description shared by the GPU solver and the CPU reference solver.
 //!
-//! Units: metres, seconds, kilograms, pascals. 2D, y up.
+//! Units: metres, seconds, kilograms, pascals. 2D (plane strain), y up.
 //! The terrain functions here are mirrored exactly in `sim-core/shaders/common.wgsl`;
 //! keep the two in sync.
 
@@ -55,24 +55,49 @@ impl Terrain {
     }
 }
 
-/// Isotropic elastic material.
+/// Snow material: Hencky elasticity + cohesive Modified Cam-Clay plasticity
+/// (after Gaume et al. 2018, "Dynamic anticrack propagation in snow").
+///
+/// Yield surface in (p, q): `(1 + 2β) q² + M² (p + β p0)(p − p0) ≤ 0`,
+/// with p = mean pressure (compression positive) and q = sqrt(3/2)·|dev τ|.
+/// Hardening: `p0 = K sinh(ξ · max(−α, 0))`, α = log(J_plastic).
+/// Compaction (α ↓) hardens, dilation (α ↑) softens.
+///
+/// Damage: plastic strain accumulates damage D ∈ [0, 1] (`D += |Δε_p| / softening_strain`),
+/// scaling the Cam-Clay strength by (1 − D). Fully damaged snow is cohesionless granular
+/// debris obeying a Drucker–Prager cone `q ≤ M_res · p` with the residual friction angle.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Material {
+pub struct SnowMaterial {
     /// Young's modulus (Pa).
     pub youngs: f32,
     pub poisson: f32,
     /// Density (kg/m³).
     pub density: f32,
+    /// Slope of the critical state line (internal friction).
+    pub friction_m: f32,
+    /// Cohesion ratio: tensile strength = β·p0.
+    pub cohesion_beta: f32,
+    /// Hardening factor ξ.
+    pub hardening_xi: f32,
+    /// Initial consolidation pressure p0 (Pa): the material's strength scale.
+    pub p0: f32,
+    /// Plastic strain to go from intact to fully damaged (brittleness).
+    pub softening_strain: f32,
+    /// Friction angle of the fully damaged, granular material (degrees).
+    pub residual_friction_deg: f32,
 }
 
-impl Material {
+impl SnowMaterial {
     /// Lamé parameters (mu, lambda).
     pub fn lame(&self) -> (f32, f32) {
         let (e, nu) = (self.youngs, self.poisson);
-        (
-            e / (2.0 * (1.0 + nu)),
-            e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)),
-        )
+        (e / (2.0 * (1.0 + nu)), e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)))
+    }
+
+    /// 2D (plane strain) bulk modulus κ = λ + μ, also used as the hardening modulus K.
+    pub fn bulk(&self) -> f32 {
+        let (mu, lambda) = self.lame();
+        lambda + mu
     }
 
     /// P-wave speed (m/s): the fastest signal the explicit solver must resolve.
@@ -80,6 +105,76 @@ impl Material {
         let (mu, lambda) = self.lame();
         ((lambda + 2.0 * mu) / self.density).sqrt()
     }
+
+    /// Drucker–Prager slope in (p, q) for the residual friction angle (plane strain).
+    pub fn residual_m(&self) -> f32 {
+        3f32.sqrt() * self.residual_friction_deg.to_radians().sin()
+    }
+
+    /// Initial α = log(J_p) that gives the configured p0.
+    pub fn alpha0(&self) -> f32 {
+        -(self.p0 / self.bulk()).asinh() / self.hardening_xi
+    }
+}
+
+/// Material ids (index into the material table). Order = bottom to top.
+pub mod material_id {
+    pub const BASE: u32 = 0;
+    pub const WEAK: u32 = 1;
+    pub const SLAB: u32 = 2;
+    pub const COUNT: usize = 3;
+    /// Removed particle (cut away). Skipped by the solver and renderer.
+    pub const DEAD: u32 = u32::MAX;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layer {
+    /// Thickness measured normal to the slope (m).
+    pub thickness: f32,
+    pub material: SnowMaterial,
+}
+
+/// Default layer materials. Stiffness is ~10–50× softer than real snow so the explicit
+/// time step stays interactive (see PLAN.md); strengths are in a realistic range.
+pub mod presets {
+    use super::SnowMaterial;
+
+    /// Old, dense, well-bonded base snow.
+    pub const BASE: SnowMaterial = SnowMaterial {
+        youngs: 3.0e5,
+        poisson: 0.3,
+        density: 350.0,
+        friction_m: 1.2,
+        cohesion_beta: 0.5,
+        hardening_xi: 1.0,
+        p0: 40.0e3,
+        softening_strain: 0.2,
+        residual_friction_deg: 35.0,
+    };
+    /// Persistent weak layer (e.g. surface hoar / depth hoar): light, soft, fragile.
+    pub const WEAK: SnowMaterial = SnowMaterial {
+        youngs: 1.0e5,
+        poisson: 0.25,
+        density: 150.0,
+        friction_m: 1.0,
+        cohesion_beta: 0.2,
+        hardening_xi: 1.0,
+        p0: 12.0e3,
+        softening_strain: 0.02,
+        residual_friction_deg: 30.0,
+    };
+    /// Cohesive slab.
+    pub const SLAB: SnowMaterial = SnowMaterial {
+        youngs: 2.0e5,
+        poisson: 0.3,
+        density: 250.0,
+        friction_m: 1.2,
+        cohesion_beta: 0.4,
+        hardening_xi: 1.0,
+        p0: 25.0e3,
+        softening_strain: 0.05,
+        residual_friction_deg: 35.0,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,15 +186,29 @@ pub struct SceneConfig {
     pub dx: f32,
     /// Particles per cell along each axis.
     pub ppc_axis: u32,
-    /// Slab thickness measured normal to the slope (m).
-    pub slab_thickness: f32,
+    /// Snowpack, bottom to top: base, weak layer, slab (indexed by `material_id`).
+    pub layers: [Layer; material_id::COUNT],
     /// Coulomb friction coefficient between snow and ground.
-    pub friction: f32,
-    pub slab: Material,
+    pub ground_friction: f32,
     /// CFL number for the time step.
     pub cfl: f32,
     /// Expected peak flow speed (m/s), added to the wave speed for the CFL limit.
     pub max_flow_speed: f32,
+    /// Duration of the initial settling phase (s): gravity ramps up with damping and
+    /// plasticity off, so the snowpack reaches equilibrium without breaking.
+    pub settle_time: f32,
+    /// Velocity damping rate during settling (1/s).
+    pub settle_damping: f32,
+}
+
+/// Solver controls that vary over time (settling schedule).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Controls {
+    /// Fraction of full gravity.
+    pub gravity_scale: f32,
+    /// Velocity damping rate (1/s); the per-substep factor is `exp(-rate * dt)`.
+    pub damping_rate: f32,
+    pub plastic: bool,
 }
 
 impl Default for SceneConfig {
@@ -109,17 +218,37 @@ impl Default for SceneConfig {
             domain: [64.0, 40.0],
             dx: 0.1,
             ppc_axis: 2,
-            slab_thickness: 1.0,
-            friction: 0.2,
-            // Softer than real slab snow (~1–10 MPa) to keep the step count interactive.
-            slab: Material {
-                youngs: 2.0e5,
-                poisson: 0.3,
-                density: 250.0,
-            },
+            layers: [
+                Layer { thickness: 0.3, material: presets::BASE },
+                // A real weak layer is mm–cm thick; MPM needs ≥ ~3 cells to let it carry
+                // localized shear and to separate the slab from the base when it is sawn.
+                Layer { thickness: 0.3, material: presets::WEAK },
+                Layer { thickness: 1.0, material: presets::SLAB },
+            ],
+            // Base snow is frozen to the ground: high enough to prevent glide up to ~60°.
+            ground_friction: 2.0,
             cfl: 0.3,
-            max_flow_speed: 20.0,
+            max_flow_speed: 25.0,
+            settle_time: 2.0,
+            settle_damping: 6.0,
         }
+    }
+}
+
+impl SceneConfig {
+    /// Settling schedule: gravity ramps up over the first half of `settle_time` with
+    /// damping and no plasticity; afterwards the full model runs undamped.
+    pub fn controls_at(&self, t: f32) -> Controls {
+        if t >= self.settle_time {
+            return Controls { gravity_scale: 1.0, damping_rate: 0.0, plastic: true };
+        }
+        let ramp = (t / (0.5 * self.settle_time)).min(1.0);
+        // Smoothstep avoids a jerk at the start and end of the ramp.
+        Controls { gravity_scale: ramp * ramp * (3.0 - 2.0 * ramp), damping_rate: self.settle_damping, plastic: false }
+    }
+
+    pub fn total_thickness(&self) -> f32 {
+        self.layers.iter().map(|l| l.thickness).sum()
     }
 }
 
@@ -127,9 +256,10 @@ impl Default for SceneConfig {
 pub struct ParticleInit {
     pub x: [f32; 2],
     pub v: [f32; 2],
-    pub mass: f32,
     pub vol0: f32,
     pub material: u32,
+    /// Initial α = log(J_plastic).
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -141,14 +271,8 @@ pub struct Scene {
     pub grid: [u32; 2],
     /// Stable time step (s).
     pub dt: f32,
-    pub mu: f32,
-    pub lambda: f32,
-    /// Mass of one full particle; used to normalise fixed-point grid sums.
+    /// Mass of one slab particle; used to normalise fixed-point grid sums.
     pub mass_ref: f32,
-}
-
-pub mod material_id {
-    pub const SLAB: u32 = 0;
 }
 
 impl Scene {
@@ -162,58 +286,58 @@ impl Scene {
         let y_flat = 3.0;
         let margin_top = 6.0;
         let x_toe = (0.65 * w).min((h - y_flat - margin_top) / slope_tan.max(1e-3));
-        let terrain = Terrain {
-            slope_tan,
-            x_toe,
-            y_flat,
-            blend: 6.0,
-        };
+        let terrain = Terrain { slope_tan, x_toe, y_flat, blend: 6.0 };
 
-        // Slab: a slope-parallel band of particles on the inclined part.
+        // Layered snowpack over the whole terrain, sampled on a regular lattice and
+        // classified by slope-normal depth.
         let spacing = dx / config.ppc_axis as f32;
         let vol0 = spacing * spacing;
-        let mass = vol0 * config.slab.density;
-        let x_start = (0.12 * w).max(3.0 * dx);
-        let x_end = x_toe - terrain.blend;
-        let y_min = terrain.height(x_end);
-        let y_max = terrain.height(x_start) + config.slab_thickness * 2.0;
+        let total = config.total_thickness();
+        let x_lo = 2.0 * dx + 0.5 * spacing;
+        let x_hi = w - 3.0 * dx;
+        let y_lo = terrain.height(x_hi);
+        let y_hi = (terrain.height(x_lo) + total * 2.0).min(h - 3.0 * dx);
 
         let mut particles = Vec::new();
-        let (nx, ny) = (
-            ((x_end - x_start) / spacing) as u32,
-            ((y_max - y_min) / spacing) as u32,
-        );
+        let nx = ((x_hi - x_lo) / spacing) as u32;
+        let ny = ((y_hi - y_lo) / spacing) as u32;
         for j in 0..ny {
             for i in 0..nx {
-                let x = [
-                    x_start + (i as f32 + 0.5) * spacing,
-                    y_min + (j as f32 + 0.5) * spacing,
-                ];
+                let x = [x_lo + i as f32 * spacing, y_lo + (j as f32 + 0.5) * spacing];
                 let d = terrain.sdf(x);
-                if d > 0.0 && d <= config.slab_thickness {
-                    particles.push(ParticleInit {
-                        x,
-                        v: [0.0; 2],
-                        mass,
-                        vol0,
-                        material: material_id::SLAB,
-                    });
+                if d <= 0.0 || d > total {
+                    continue;
+                }
+                let mut top = 0.0;
+                for (id, layer) in config.layers.iter().enumerate() {
+                    top += layer.thickness;
+                    if d <= top {
+                        particles.push(ParticleInit {
+                            x,
+                            v: [0.0; 2],
+                            vol0,
+                            material: id as u32,
+                            alpha: layer.material.alpha0(),
+                        });
+                        break;
+                    }
                 }
             }
         }
 
-        let (mu, lambda) = config.slab.lame();
-        let dt = config.cfl * dx / (config.slab.wave_speed() + config.max_flow_speed);
-        Self {
-            config,
-            terrain,
-            particles,
-            grid,
-            dt,
-            mu,
-            lambda,
-            mass_ref: mass,
-        }
+        let max_wave = config.layers.iter().map(|l| l.material.wave_speed()).fold(0.0, f32::max);
+        let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
+        let mass_ref = vol0 * config.layers[material_id::SLAB as usize].material.density;
+        Self { config, terrain, particles, grid, dt, mass_ref }
+    }
+
+    pub fn material(&self, id: u32) -> &SnowMaterial {
+        &self.config.layers[id as usize].material
+    }
+
+    /// Particle mass for a material id.
+    pub fn mass(&self, p: &ParticleInit) -> f32 {
+        p.vol0 * self.material(p.material).density
     }
 }
 
@@ -223,36 +347,42 @@ mod tests {
 
     #[test]
     fn terrain_is_continuous_and_slope_matches_derivative() {
-        let t = Terrain {
-            slope_tan: 0.78,
-            x_toe: 40.0,
-            y_flat: 3.0,
-            blend: 6.0,
-        };
+        let t = Terrain { slope_tan: 0.78, x_toe: 40.0, y_flat: 3.0, blend: 6.0 };
         let eps = 1e-3;
         for i in 0..640 {
             let x = i as f32 * 0.1;
             let fd = (t.height(x + eps) - t.height(x - eps)) / (2.0 * eps);
-            assert!(
-                (fd - t.slope(x)).abs() < 2e-2,
-                "x={x}: fd={fd} analytic={}",
-                t.slope(x)
-            );
+            assert!((fd - t.slope(x)).abs() < 2e-2, "x={x}: fd={fd} analytic={}", t.slope(x));
         }
         assert!((t.height(0.0) - (3.0 + 0.78 * 40.0)).abs() < 1e-4);
         assert!((t.height(60.0) - 3.0).abs() < 1e-4);
     }
 
     #[test]
-    fn default_scene_is_sane() {
+    fn default_scene_has_three_layers_in_order() {
         let s = Scene::build(SceneConfig::default());
-        assert!(s.particles.len() > 5_000, "{} particles", s.particles.len());
+        let mut counts = [0usize; 3];
         for p in &s.particles {
             let d = s.terrain.sdf(p.x);
-            assert!(d > 0.0 && d <= 1.0);
-            assert!(p.x[0] > 0.0 && p.x[0] < 64.0 && p.x[1] > 0.0 && p.x[1] < 40.0);
+            let expected = if d <= 0.3 {
+                material_id::BASE
+            } else if d <= 0.6 {
+                material_id::WEAK
+            } else {
+                material_id::SLAB
+            };
+            assert_eq!(p.material, expected, "depth {d}");
+            counts[p.material as usize] += 1;
         }
-        // Wave speed ~33 m/s → dt ~0.57 ms at dx = 0.1.
-        assert!(s.dt > 3e-4 && s.dt < 1e-3, "dt = {}", s.dt);
+        assert!(counts.iter().all(|&c| c > 1000), "{counts:?}");
+        assert!(s.dt > 2e-4 && s.dt < 1e-3, "dt = {}", s.dt);
+    }
+
+    #[test]
+    fn alpha0_reproduces_p0() {
+        for m in [presets::BASE, presets::WEAK, presets::SLAB] {
+            let p0 = m.bulk() * (m.hardening_xi * -m.alpha0()).sinh();
+            assert!((p0 - m.p0).abs() / m.p0 < 1e-4);
+        }
     }
 }

@@ -1,72 +1,40 @@
 //! CPU reference implementation of the 2D MLS-MPM solver in `sim-core/shaders/mpm.wgsl`.
 //!
 //! Same algorithm, f64 arithmetic, no fixed-point grid. Kept straightforward so that
-//! it's easy to check against the paper and to diff against the WGSL.
+//! it's easy to check against the papers and to diff against the WGSL.
 
-use sim_model::{GRAVITY, Scene, Terrain};
+pub mod constitutive;
 
-type V2 = [f64; 2];
+use constitutive::MatConst;
+use sim_model::{GRAVITY, Scene, Terrain, material_id};
+
+pub type V2 = [f64; 2];
 /// Row-major 2x2: [[m00, m01], [m10, m11]].
-type M2 = [[f64; 2]; 2];
+pub type M2 = [[f64; 2]; 2];
 
 const I2: M2 = [[1.0, 0.0], [0.0, 1.0]];
 
 fn add(a: M2, b: M2) -> M2 {
-    [
-        [a[0][0] + b[0][0], a[0][1] + b[0][1]],
-        [a[1][0] + b[1][0], a[1][1] + b[1][1]],
-    ]
-}
-fn sub(a: M2, b: M2) -> M2 {
-    [
-        [a[0][0] - b[0][0], a[0][1] - b[0][1]],
-        [a[1][0] - b[1][0], a[1][1] - b[1][1]],
-    ]
+    [[a[0][0] + b[0][0], a[0][1] + b[0][1]], [a[1][0] + b[1][0], a[1][1] + b[1][1]]]
 }
 fn scale(a: M2, s: f64) -> M2 {
     [[a[0][0] * s, a[0][1] * s], [a[1][0] * s, a[1][1] * s]]
 }
-fn mul(a: M2, b: M2) -> M2 {
+pub fn mul(a: M2, b: M2) -> M2 {
     [
-        [
-            a[0][0] * b[0][0] + a[0][1] * b[1][0],
-            a[0][0] * b[0][1] + a[0][1] * b[1][1],
-        ],
-        [
-            a[1][0] * b[0][0] + a[1][1] * b[1][0],
-            a[1][0] * b[0][1] + a[1][1] * b[1][1],
-        ],
+        [a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],
+        [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]],
     ]
 }
 fn mulv(a: M2, v: V2) -> V2 {
-    [
-        a[0][0] * v[0] + a[0][1] * v[1],
-        a[1][0] * v[0] + a[1][1] * v[1],
-    ]
-}
-fn transpose(a: M2) -> M2 {
-    [[a[0][0], a[1][0]], [a[0][1], a[1][1]]]
-}
-fn det(a: M2) -> f64 {
-    a[0][0] * a[1][1] - a[0][1] * a[1][0]
+    [a[0][0] * v[0] + a[0][1] * v[1], a[1][0] * v[0] + a[1][1] * v[1]]
 }
 fn outer(a: V2, b: V2) -> M2 {
     [[a[0] * b[0], a[0] * b[1]], [a[1] * b[0], a[1] * b[1]]]
 }
 
-/// Rotation of the 2x2 polar decomposition.
-fn polar_r(f: M2) -> M2 {
-    let theta = (f[1][0] - f[0][1]).atan2(f[0][0] + f[1][1]);
-    let (s, c) = theta.sin_cos();
-    [[c, -s], [s, c]]
-}
-
 fn weights(fx: f64) -> [f64; 3] {
-    [
-        0.5 * (1.5 - fx).powi(2),
-        0.75 - (fx - 1.0).powi(2),
-        0.5 * (fx - 0.5).powi(2),
-    ]
+    [0.5 * (1.5 - fx).powi(2), 0.75 - (fx - 1.0).powi(2), 0.5 * (fx - 0.5).powi(2)]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,18 +43,41 @@ pub struct Particle {
     pub v: V2,
     pub c: M2,
     pub f: M2,
-    pub mass: f64,
     pub vol0: f64,
+    pub material: u32,
+    pub alpha: f64,
+    pub damage: f64,
+}
+
+/// Per-step controls (mirrors the dynamic part of the GPU `SimParams`).
+#[derive(Debug, Clone, Copy)]
+pub struct StepControls {
+    /// Fraction of full gravity (ramped during settling).
+    pub gravity_scale: f64,
+    /// Grid velocity multiplier per substep (1 = no damping).
+    pub damping: f64,
+    pub plastic: bool,
+}
+
+impl StepControls {
+    pub fn from_controls(c: sim_model::Controls, dt: f64) -> Self {
+        Self {
+            gravity_scale: c.gravity_scale as f64,
+            damping: (-(c.damping_rate as f64) * dt).exp(),
+            plastic: c.plastic,
+        }
+    }
+}
+
+impl Default for StepControls {
+    fn default() -> Self {
+        Self { gravity_scale: 1.0, damping: 1.0, plastic: true }
+    }
 }
 
 /// f64 versions of the terrain functions.
 fn terrain_sdf_normal(t: &Terrain, p: V2) -> (f64, V2) {
-    let (tan, x_toe, y_flat, blend) = (
-        t.slope_tan as f64,
-        t.x_toe as f64,
-        t.y_flat as f64,
-        t.blend as f64,
-    );
+    let (tan, x_toe, y_flat, blend) = (t.slope_tan as f64, t.x_toe as f64, t.y_flat as f64, t.blend as f64);
     let a = y_flat + tan * (x_toe - p[0]);
     let h = (0.5 + 0.5 * (a - y_flat) / blend).clamp(0.0, 1.0);
     let height = y_flat + (a - y_flat) * h + blend * h * (1.0 - h);
@@ -117,11 +108,7 @@ impl Grid {
                     continue;
                 }
                 let dpos = [(gx as f64 - fx[0]) * self.dx, (gy as f64 - fx[1]) * self.dx];
-                visit(
-                    ny as usize * self.w + nx as usize,
-                    wx[gx as usize] * wy[gy as usize],
-                    dpos,
-                );
+                visit(ny as usize * self.w + nx as usize, wx[gx as usize] * wy[gy as usize], dpos);
             }
         }
     }
@@ -132,9 +119,8 @@ pub struct RefSolver {
     grid_w: usize,
     grid_h: usize,
     dx: f64,
-    dt: f64,
-    mu: f64,
-    lambda: f64,
+    pub dt: f64,
+    mats: Vec<MatConst>,
     friction: f64,
     terrain: Terrain,
     grid_m: Vec<f64>,
@@ -151,8 +137,10 @@ impl RefSolver {
                 v: [p.v[0] as f64, p.v[1] as f64],
                 c: [[0.0; 2]; 2],
                 f: I2,
-                mass: p.mass as f64,
                 vol0: p.vol0 as f64,
+                material: p.material,
+                alpha: p.alpha as f64,
+                damage: 0.0,
             })
             .collect();
         let (w, h) = (scene.grid[0] as usize, scene.grid[1] as usize);
@@ -162,24 +150,40 @@ impl RefSolver {
             grid_h: h,
             dx: scene.config.dx as f64,
             dt: scene.dt as f64,
-            mu: scene.mu as f64,
-            lambda: scene.lambda as f64,
-            friction: scene.config.friction as f64,
+            mats: scene.config.layers.iter().map(|l| MatConst::from(&l.material)).collect(),
+            friction: scene.config.ground_friction as f64,
             terrain: scene.terrain,
             grid_m: vec![0.0; w * h],
             grid_mv: vec![[0.0; 2]; w * h],
         }
     }
 
-    fn grid(&self) -> Grid {
-        Grid {
-            w: self.grid_w,
-            h: self.grid_h,
-            dx: self.dx,
+    /// Remove particles (mark DEAD) within `radius` of segment a–b whose material bit is in `mask`.
+    pub fn cut(&mut self, a: [f32; 2], b: [f32; 2], radius: f32, mask: u32) {
+        let (a, b) = ([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64]);
+        let ab = [b[0] - a[0], b[1] - a[1]];
+        let len2 = (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-12);
+        for p in &mut self.particles {
+            if p.material == material_id::DEAD || mask & (1 << p.material) == 0 {
+                continue;
+            }
+            let t = (((p.x[0] - a[0]) * ab[0] + (p.x[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0);
+            let d = ((p.x[0] - a[0] - t * ab[0]).powi(2) + (p.x[1] - a[1] - t * ab[1]).powi(2)).sqrt();
+            if d <= radius as f64 {
+                p.material = material_id::DEAD;
+            }
         }
     }
 
+    fn grid(&self) -> Grid {
+        Grid { w: self.grid_w, h: self.grid_h, dx: self.dx }
+    }
+
     pub fn step(&mut self) {
+        self.step_with(StepControls::default());
+    }
+
+    pub fn step_with(&mut self, ctl: StepControls) {
         let (dx, dt) = (self.dx, self.dt);
         let grid = self.grid();
         let inv_dx2 = 1.0 / (dx * dx);
@@ -188,19 +192,18 @@ impl RefSolver {
 
         // P2G
         for p in self.particles.clone() {
-            let j = det(p.f);
-            let r = polar_r(p.f);
-            let vol = self.lambda * (j - 1.0) * j;
-            let tau = add(
-                scale(mul(sub(p.f, r), transpose(p.f)), 2.0 * self.mu),
-                scale(I2, vol),
-            );
-            let affine = add(scale(tau, -dt * p.vol0 * 4.0 * inv_dx2), scale(p.c, p.mass));
+            if p.material == material_id::DEAD {
+                continue;
+            }
+            let mat = self.mats[p.material as usize];
+            let mass = p.vol0 * mat.density;
+            let tau = constitutive::kirchhoff(p.f, &mat);
+            let affine = add(scale(tau, -dt * p.vol0 * 4.0 * inv_dx2), scale(p.c, mass));
             grid.stencil(p.x, |n, w, dpos| {
                 let a = mulv(affine, dpos);
-                self.grid_mv[n][0] += w * (p.mass * p.v[0] + a[0]);
-                self.grid_mv[n][1] += w * (p.mass * p.v[1] + a[1]);
-                self.grid_m[n] += w * p.mass;
+                self.grid_mv[n][0] += w * (mass * p.v[0] + a[0]);
+                self.grid_mv[n][1] += w * (mass * p.v[1] + a[1]);
+                self.grid_m[n] += w * mass;
             });
         }
 
@@ -211,10 +214,8 @@ impl RefSolver {
                 self.grid_mv[n] = [0.0; 2];
                 continue;
             }
-            let mut v = [
-                self.grid_mv[n][0] / m,
-                self.grid_mv[n][1] / m - dt * GRAVITY as f64,
-            ];
+            let g = dt * GRAVITY as f64 * ctl.gravity_scale;
+            let mut v = [self.grid_mv[n][0] / m * ctl.damping, (self.grid_mv[n][1] / m - g) * ctl.damping];
             let (ix, iy) = (n % self.grid_w, n / self.grid_w);
             let pos = [ix as f64 * dx, iy as f64 * dx];
             let (phi, nrm) = terrain_sdf_normal(&self.terrain, pos);
@@ -247,6 +248,9 @@ impl RefSolver {
         let hi = [(self.grid_w - 3) as f64 * dx, (self.grid_h - 3) as f64 * dx];
         for i in 0..self.particles.len() {
             let p = self.particles[i];
+            if p.material == material_id::DEAD {
+                continue;
+            }
             let mut v = [0.0; 2];
             let mut c = [[0.0; 2]; 2];
             grid.stencil(p.x, |n, w, dpos| {
@@ -258,11 +262,12 @@ impl RefSolver {
             let q = &mut self.particles[i];
             q.v = v;
             q.c = c;
-            q.x = [
-                (q.x[0] + dt * v[0]).clamp(lo, hi[0]),
-                (q.x[1] + dt * v[1]).clamp(lo, hi[1]),
-            ];
+            q.x = [(q.x[0] + dt * v[0]).clamp(lo, hi[0]), (q.x[1] + dt * v[1]).clamp(lo, hi[1])];
             q.f = mul(add(I2, scale(c, dt)), q.f);
+            if ctl.plastic {
+                let mat = &self.mats[q.material as usize];
+                q.f = constitutive::return_map(q.f, &mut q.alpha, &mut q.damage, mat);
+            }
         }
     }
 }
@@ -272,69 +277,54 @@ mod tests {
     use super::*;
     use sim_model::SceneConfig;
 
-    #[test]
-    fn polar_r_recovers_rotation() {
-        let (s, c) = 0.3f64.sin_cos();
-        let rot = [[c, -s], [s, c]];
-        let stretch = [[1.2, 0.1], [0.1, 0.9]];
-        let r = polar_r(mul(rot, stretch));
-        for i in 0..2 {
-            for j in 0..2 {
-                assert!((r[i][j] - rot[i][j]).abs() < 1e-12);
-            }
-        }
+    fn scene(dx: f32) -> Scene {
+        Scene::build(SceneConfig { dx, ..Default::default() })
     }
 
     #[test]
     fn mass_and_momentum_transfer_is_consistent() {
         // With zero stress and zero C, P2G must conserve mass and momentum exactly.
-        let scene = Scene::build(SceneConfig {
-            dx: 0.5,
-            ..Default::default()
-        });
-        let mut s = RefSolver::new(&scene);
-        for p in &mut s.particles {
-            p.v = [1.0, -2.0];
-        }
-        let total_mass: f64 = s.particles.iter().map(|p| p.mass).sum();
-        s.grid_m.fill(0.0);
+        let s = RefSolver::new(&scene(0.5));
+        let mass = |p: &Particle| p.vol0 * s.mats[p.material as usize].density;
+        let total_mass: f64 = s.particles.iter().map(mass).sum();
         let mut grid_m = vec![0.0; s.grid_m.len()];
         let mut grid_mx = vec![0.0; s.grid_m.len()];
         for p in &s.particles {
             s.grid().stencil(p.x, |n, w, _| {
-                grid_m[n] += w * p.mass;
-                grid_mx[n] += w * p.mass * p.v[0];
+                grid_m[n] += w * mass(p);
+                grid_mx[n] += w * mass(p) * 1.5;
             });
         }
         let gm: f64 = grid_m.iter().sum();
         let gmx: f64 = grid_mx.iter().sum();
         assert!((gm - total_mass).abs() < 1e-9 * total_mass);
-        assert!((gmx - total_mass).abs() < 1e-9 * total_mass);
+        assert!((gmx - 1.5 * total_mass).abs() < 1e-9 * total_mass);
     }
 
     #[test]
-    fn slab_slides_downhill() {
-        // tan(38°) ≈ 0.78 > friction 0.2: the slab must accelerate down-slope.
-        let scene = Scene::build(SceneConfig {
-            dx: 0.5,
-            ..Default::default()
-        });
-        let mut s = RefSolver::new(&scene);
-        for _ in 0..200 {
-            s.step();
+    fn settling_reaches_rest() {
+        // Gravity ramp + damping, elastic only: the snowpack must come to rest.
+        let sc = scene(0.25);
+        let mut s = RefSolver::new(&sc);
+        let steps = (sc.config.settle_time as f64 / s.dt) as usize;
+        for k in 0..steps {
+            let c = sc.config.controls_at(k as f32 * sc.dt);
+            s.step_with(StepControls::from_controls(c, s.dt));
         }
-        let n = s.particles.len() as f64;
-        let vx = s.particles.iter().map(|p| p.v[0]).sum::<f64>() / n;
-        let vy = s.particles.iter().map(|p| p.v[1]).sum::<f64>() / n;
-        assert!(vx > 0.0 && vy < 0.0, "mean v = ({vx}, {vy})");
-        // Downhill speed should be in the ballpark of g(sinθ - μcosθ)t.
-        let t = 200.0 * s.dt;
-        let th = 38f64.to_radians();
-        let expected = 9.81 * (th.sin() - 0.2 * th.cos()) * t;
-        let speed = (vx * vx + vy * vy).sqrt();
-        assert!(
-            speed > 0.5 * expected && speed < 1.5 * expected,
-            "speed {speed} vs {expected}"
-        );
+        let mut speeds: Vec<f64> = s.particles.iter().map(|p| (p.v[0].powi(2) + p.v[1].powi(2)).sqrt()).collect();
+        speeds.sort_by(f64::total_cmp);
+        let p99 = speeds[speeds.len() * 99 / 100];
+        let vmax = *speeds.last().unwrap();
+        // The free edge at the top-left wall rings a little longer than the bulk.
+        assert!(p99 < 0.05 && vmax < 0.2, "after settling: p99 {p99}, max {vmax}");
+    }
+
+    #[test]
+    fn dead_particles_are_ignored() {
+        let mut s = RefSolver::new(&scene(0.5));
+        let before = s.particles[0];
+        s.particles[0].material = material_id::DEAD;
+        s.step();
+        assert_eq!(s.particles[0].x, before.x);
     }
 }

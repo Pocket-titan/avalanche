@@ -30,6 +30,24 @@ pub struct Stats {
     #[wasm_bindgen(js_name = simTime)]
     pub sim_time: f32,
     pub throttled: bool,
+    /// 0 = settling, 1 = stable, 2 = cracking, 3 = avalanche.
+    pub status: u32,
+    /// Settling progress 0..1.
+    #[wasm_bindgen(js_name = settleProgress)]
+    pub settle_progress: f32,
+    /// Fraction of slab particles moving faster than 0.5 m/s.
+    #[wasm_bindgen(js_name = slabMoving)]
+    pub slab_moving: f32,
+    /// Fraction of the weak layer that has failed (damage > 0.5).
+    #[wasm_bindgen(js_name = weakFailed)]
+    pub weak_failed: f32,
+    #[wasm_bindgen(js_name = maxSpeed)]
+    pub max_speed: f32,
+    /// Particles removed by cuts.
+    pub removed: u32,
+    /// Current brush radius in screen pixels (device pixels).
+    #[wasm_bindgen(js_name = brushPx)]
+    pub brush_px: f32,
 }
 
 #[wasm_bindgen]
@@ -89,22 +107,58 @@ impl Simulator {
         self.inner.set_config(c);
     }
 
-    /// Snow–ground Coulomb friction coefficient. Rebuilds the scene.
-    #[wasm_bindgen(js_name = setFriction)]
-    pub fn set_friction(&mut self, mu: f32) {
+    /// Weak-layer strength: initial consolidation pressure p0 in kPa. Rebuilds the scene.
+    #[wasm_bindgen(js_name = setWeakStrength)]
+    pub fn set_weak_strength(&mut self, kpa: f32) {
         let mut c = self.inner.config();
-        c.friction = mu.clamp(0.0, 2.0);
+        c.layers[sim_model::material_id::WEAK as usize].material.p0 = kpa.clamp(1.0, 100.0) * 1e3;
         self.inner.set_config(c);
     }
 
-    /// 0 = snow, 1 = speed.
+    /// Slab thickness (slope-normal, m). Rebuilds the scene.
+    #[wasm_bindgen(js_name = setSlabThickness)]
+    pub fn set_slab_thickness(&mut self, m: f32) {
+        let mut c = self.inner.config();
+        c.layers[sim_model::material_id::SLAB as usize].thickness = m.clamp(0.2, 3.0);
+        self.inner.set_config(c);
+    }
+
+    /// 0 = layers, 1 = speed, 2 = damage/compaction.
     #[wasm_bindgen(js_name = setColorMode)]
     pub fn set_color_mode(&mut self, mode: u32) {
-        self.inner.set_color_mode(if mode == 1 {
-            sim_core::ColorMode::Speed
-        } else {
-            sim_core::ColorMode::Snow
+        self.inner.set_color_mode(match mode {
+            1 => sim_core::ColorMode::Speed,
+            2 => sim_core::ColorMode::Softening,
+            _ => sim_core::ColorMode::Layers,
         });
+    }
+
+    /// Saw only the weak layer (like a Propagation Saw Test) instead of everything.
+    #[wasm_bindgen(js_name = setWeakLayerOnly)]
+    pub fn set_weak_layer_only(&mut self, on: bool) {
+        self.inner.brush.material_mask = if on { sim_core::CutSegment::WEAK_ONLY } else { sim_core::CutSegment::ALL };
+    }
+
+    /// Base brush radius in metres.
+    #[wasm_bindgen(js_name = setBrushRadius)]
+    pub fn set_brush_radius(&mut self, m: f32) {
+        self.inner.brush.radius = m.clamp(0.05, 1.0);
+    }
+
+    /// Pointer events in device pixels (origin top-left of the canvas).
+    #[wasm_bindgen(js_name = pointerDown)]
+    pub fn pointer_down(&mut self, x: f32, y: f32) {
+        self.inner.pointer_down([x, y]);
+    }
+
+    #[wasm_bindgen(js_name = pointerMove)]
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        self.inner.pointer_move([x, y]);
+    }
+
+    #[wasm_bindgen(js_name = pointerUp)]
+    pub fn pointer_up(&mut self) {
+        self.inner.pointer_up();
     }
 
     #[wasm_bindgen(js_name = setTimeScale)]
@@ -123,16 +177,19 @@ impl Simulator {
             dt_ms: s.dt * 1e3,
             sim_time: s.sim_time,
             throttled: s.throttled,
+            status: s.status as u32,
+            settle_progress: (s.sim_time / self.inner.config().settle_time).min(1.0),
+            slab_moving: s.gpu.moving_fraction(),
+            weak_failed: s.gpu.weak_failed_fraction(),
+            max_speed: s.gpu.max_speed(),
+            removed: s.gpu.removed,
+            brush_px: s.brush_radius * self.inner.pixels_per_metre(),
         }
     }
 
     #[wasm_bindgen(js_name = adapterName)]
     pub fn adapter_name(&self) -> String {
         let info = self.inner.adapter_info();
-        if info.name.is_empty() {
-            format!("{:?}", info.backend)
-        } else {
-            info.name.clone()
-        }
+        if info.name.is_empty() { format!("{:?}", info.backend) } else { info.name.clone() }
     }
 }

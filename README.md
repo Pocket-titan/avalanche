@@ -13,8 +13,10 @@ MLS-MPM on the GPU (WebGPU) with Rust + `wgpu`, and a TypeScript UI. See [PLAN.m
 
 ## Controls
 
-Space = pause/play, R = reset. Sliders for slope angle, ground friction, resolution and speed.
-Native app: C toggles colour-by-speed.
+Drag on the snowpack to saw it; hold still to cut deeper. Tick **Weak layer only** to saw just
+the pink weak layer, like a Propagation Saw Test. Space = pause/play, R = reset to the settled
+snowpack. Sliders for slope, weak-layer strength, slab thickness, resolution and speed; colour by
+layer, speed, or damage/compaction. Native app: Space, R, and C (colour mode).
 
 ## Run
 
@@ -30,6 +32,12 @@ cargo test --workspace --release
 
 # Headless solver benchmark
 cargo run -p sim-native --release -- --bench
+
+# Headless propagation saw test sweep: weak-layer p0 (kPa) and slope (deg)
+cargo run -p sim-native --release -- --pst 12 38
+
+# Stress state of each layer after settling, relative to its yield surface
+cargo run -p sim-native --release -- --diag 12
 
 # Production web build -> web/dist
 cd web && npm run build

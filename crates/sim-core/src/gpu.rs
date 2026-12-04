@@ -71,13 +71,7 @@ impl GpuContext {
             adapter_info.device_type,
             adapter_info.backend
         );
-        Ok(Self {
-            adapter,
-            device,
-            queue,
-            adapter_info,
-            timestamps,
-        })
+        Ok(Self { adapter, device, queue, adapter_info, timestamps })
     }
 }
 
@@ -88,12 +82,7 @@ pub struct Presenter {
 }
 
 impl Presenter {
-    pub fn new(
-        ctx: &GpuContext,
-        surface: wgpu::Surface<'static>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, InitError> {
+    pub fn new(ctx: &GpuContext, surface: wgpu::Surface<'static>, width: u32, height: u32) -> Result<Self, InitError> {
         let mut config = surface
             .get_default_config(&ctx.adapter, width.max(1), height.max(1))
             .ok_or(InitError::UnsupportedSurface)?;

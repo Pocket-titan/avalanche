@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 # Browser-only crate: everything is gated so `cargo test --workspace` stays native-clean.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sim-core = { path = "../sim-core" }
+sim-model = { path = "../sim-model" }
 wgpu = { workspace = true, features = ["webgpu"] }
 log.workspace = true
 wasm-bindgen.workspace = true

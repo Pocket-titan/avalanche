@@ -5,6 +5,7 @@
 //! Headless users (tests, benchmarks) use [`GpuContext`] + [`Solver`] directly.
 
 mod gpu;
+mod readback;
 mod render;
 mod shader;
 mod solver;
@@ -13,8 +14,45 @@ mod timer;
 pub use gpu::{GpuContext, InitError, Presenter};
 pub use render::{Camera, ColorMode};
 pub use sim_model::{Scene, SceneConfig};
-pub use solver::{GpuParticle, Solver, initial_particles};
+pub use solver::{CutSegment, GpuParticle, GpuStats, MOVING_SPEED, Solver, initial_particles};
 pub use timer::GpuTimer;
+
+/// High-level state of the snowpack, derived from the GPU statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum Status {
+    /// Initial settling phase (gravity ramp, no plasticity); cuts are ignored.
+    #[default]
+    Settling,
+    Stable,
+    /// Weak-layer failure is spreading but the slab hasn't released yet.
+    Cracking,
+    /// A substantial part of the slab is moving.
+    Avalanche,
+}
+
+/// Brush for cutting with the pointer.
+#[derive(Debug, Clone, Copy)]
+pub struct Brush {
+    /// Radius when tapping/dragging (m).
+    pub radius: f32,
+    /// Extra radius per second while the pointer is held (m/s): "deeper" cuts.
+    pub growth: f32,
+    pub max_radius: f32,
+    /// Which materials the saw removes (see `CutSegment::ALL` / `WEAK_ONLY`).
+    pub material_mask: u32,
+}
+
+impl Default for Brush {
+    fn default() -> Self {
+        Self { radius: 0.12, growth: 0.4, max_radius: 0.8, material_mask: CutSegment::ALL }
+    }
+}
+
+struct PointerState {
+    last: [f32; 2],
+    held: f32,
+}
 
 use render::Renderer;
 
@@ -33,6 +71,11 @@ pub struct FrameStats {
     pub sim_time: f32,
     /// True if the last frame hit the substep cap (simulation running slower than real time).
     pub throttled: bool,
+    pub status: Status,
+    /// Latest GPU statistics (a few frames old).
+    pub gpu: GpuStats,
+    /// Current brush radius (grows while the pointer is held).
+    pub brush_radius: f32,
 }
 
 pub struct Simulator {
@@ -53,6 +96,10 @@ pub struct Simulator {
     frame: u64,
     last_substeps: u32,
     throttled: bool,
+    settled: bool,
+    pub brush: Brush,
+    pointer: Option<PointerState>,
+    pending_cuts: Vec<CutSegment>,
 }
 
 impl Simulator {
@@ -67,9 +114,7 @@ impl Simulator {
         let config = SceneConfig::default();
         let solver = Solver::new(&ctx.device, Scene::build(config));
         let renderer = Renderer::new(&ctx.device, presenter.config.format, &solver);
-        let timer = ctx
-            .timestamps
-            .then(|| GpuTimer::new(&ctx.device, &ctx.queue, 4));
+        let timer = ctx.timestamps.then(|| GpuTimer::new(&ctx.device, &ctx.queue, 4));
         let camera = Camera::fit(config.domain, width, height);
         Ok(Self {
             ctx,
@@ -87,6 +132,10 @@ impl Simulator {
             frame: 0,
             last_substeps: 0,
             throttled: false,
+            settled: false,
+            brush: Brush::default(),
+            pointer: None,
+            pending_cuts: Vec::new(),
         })
     }
 
@@ -105,13 +154,61 @@ impl Simulator {
         }
         self.solver = Solver::new(&self.ctx.device, Scene::build(config));
         self.renderer.bind_solver(&self.ctx.device, &self.solver);
-        self.camera = Camera::fit(
-            config.domain,
-            self.presenter.config.width,
-            self.presenter.config.height,
-        );
+        self.camera = Camera::fit(config.domain, self.presenter.config.width, self.presenter.config.height);
         self.sim_time = 0.0;
         self.accumulator = 0.0;
+        self.settled = false;
+        self.pending_cuts.clear();
+    }
+
+    fn to_world(&self, px: [f32; 2]) -> [f32; 2] {
+        self.camera.screen_to_world(px, self.presenter.config.width, self.presenter.config.height)
+    }
+
+    fn current_radius(&self) -> f32 {
+        let held = self.pointer.as_ref().map_or(0.0, |p| p.held);
+        (self.brush.radius + self.brush.growth * held).min(self.brush.max_radius)
+    }
+
+    fn push_cut(&mut self, a: [f32; 2], b: [f32; 2]) {
+        // Cuts during settling would end up in the reset snapshot; ignore them.
+        if self.settled && self.pending_cuts.len() < solver::MAX_SEGMENTS {
+            let seg = CutSegment::new(a, b, self.current_radius(), self.brush.material_mask);
+            self.pending_cuts.push(seg);
+        }
+    }
+
+    /// Start cutting at a pixel position (device pixels, origin top-left).
+    pub fn pointer_down(&mut self, px: [f32; 2]) {
+        let w = self.to_world(px);
+        self.pointer = Some(PointerState { last: w, held: 0.0 });
+        self.push_cut(w, w);
+    }
+
+    pub fn pointer_move(&mut self, px: [f32; 2]) {
+        let w = self.to_world(px);
+        if let Some(last) = self.pointer.as_ref().map(|p| p.last) {
+            self.push_cut(last, w);
+            if let Some(p) = &mut self.pointer {
+                p.last = w;
+            }
+        }
+    }
+
+    pub fn pointer_up(&mut self) {
+        self.pointer = None;
+    }
+
+    /// Cut along a world-space segment (for scripted experiments).
+    pub fn cut(&mut self, segment: CutSegment) {
+        if self.settled {
+            self.pending_cuts.push(segment);
+        }
+    }
+
+    /// Pixels per metre on screen (for drawing the brush outline in the UI).
+    pub fn pixels_per_metre(&self) -> f32 {
+        self.presenter.config.width as f32 / self.camera.extent[0]
     }
 
     pub fn reset(&mut self) {
@@ -140,6 +237,8 @@ impl Simulator {
     }
 
     /// Number of substeps to run for `dt` real seconds (fixed solver dt, accumulated).
+    /// Never crosses the end of the settling phase within one frame, so each frame
+    /// runs with a single set of controls.
     fn plan_substeps(&mut self, dt: f32) -> u32 {
         if self.paused {
             return 0;
@@ -148,13 +247,13 @@ impl Simulator {
         self.accumulator += dt.clamp(0.0, 1.0 / 30.0) * self.time_scale;
         let step = self.solver.scene.dt;
         let wanted = (self.accumulator / step).floor() as u32;
-        let n = wanted.min(self.max_substeps);
+        let mut n = wanted.min(self.max_substeps);
         self.throttled = wanted > self.max_substeps;
-        self.accumulator = if self.throttled {
-            0.0
-        } else {
-            self.accumulator - n as f32 * step
-        };
+        if !self.settled {
+            let to_settle = ((self.solver.scene.config.settle_time - self.sim_time) / step).ceil().max(1.0);
+            n = n.min(to_settle as u32);
+        }
+        self.accumulator = if self.throttled { 0.0 } else { self.accumulator - n as f32 * step };
         n
     }
 
@@ -163,36 +262,50 @@ impl Simulator {
         if let Some(t) = &mut self.timer {
             t.begin_frame();
         }
+        self.solver.begin_frame();
         let Some(frame) = self.presenter.acquire(&self.ctx.device) else {
             return;
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame"),
-            });
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder =
+            self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
         if self.pending_reset {
             self.solver.reset(&mut encoder);
             self.pending_reset = false;
-            self.sim_time = 0.0;
+            self.sim_time = if self.settled { self.solver.scene.config.settle_time } else { 0.0 };
             self.accumulator = 0.0;
+            self.pending_cuts.clear();
+        }
+
+        // Holding the pointer still keeps cutting, with a growing radius.
+        if let Some(last) = self.pointer.as_ref().map(|p| p.last) {
+            self.push_cut(last, last);
+            if let Some(p) = &mut self.pointer {
+                p.held += dt;
+            }
+        }
+        if !self.pending_cuts.is_empty() {
+            self.solver.record_cut(&self.ctx.queue, &mut encoder, &self.pending_cuts);
+            self.pending_cuts.clear();
         }
 
         let substeps = self.plan_substeps(dt);
-        self.solver
-            .record(&mut encoder, substeps, self.timer.as_mut());
+        let controls = self.solver.scene.config.controls_at(self.sim_time);
+        self.solver.set_controls(&self.ctx.queue, controls);
+        self.solver.record(&mut encoder, substeps, self.timer.as_mut());
         self.sim_time += substeps as f32 * self.solver.scene.dt;
         self.last_substeps = substeps;
+        if !self.settled && self.sim_time >= self.solver.scene.config.settle_time - 1e-6 {
+            self.solver.save_snapshot(&mut encoder);
+            self.settled = true;
+            log::info!("snowpack settled at t = {:.2} s", self.sim_time);
+        }
+        self.solver.record_stats(&mut encoder);
 
         let size = [self.presenter.config.width, self.presenter.config.height];
         let ts = self.timer.as_mut().and_then(|t| t.render_pass());
-        self.renderer
-            .prepare(&self.ctx.queue, size, &self.camera, &self.solver);
+        self.renderer.prepare(&self.ctx.queue, size, &self.camera, &self.solver);
         self.renderer.draw(&mut encoder, &view, &self.solver, ts);
 
         if let Some(t) = &self.timer {
@@ -202,6 +315,7 @@ impl Simulator {
         if let Some(t) = &mut self.timer {
             t.after_submit();
         }
+        self.solver.after_submit();
         self.ctx.queue.present(frame);
 
         // Drive map_async callbacks on native; a no-op on WebGPU.
@@ -219,6 +333,20 @@ impl Simulator {
             dt: self.solver.scene.dt,
             sim_time: self.sim_time,
             throttled: self.throttled,
+            status: self.status(),
+            gpu: self.solver.stats().unwrap_or_default(),
+            brush_radius: self.current_radius(),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        if !self.settled {
+            return Status::Settling;
+        }
+        match self.solver.stats() {
+            Some(s) if s.moving_fraction() > 0.15 => Status::Avalanche,
+            Some(s) if s.weak_failed_fraction() > 0.01 || s.slab_moving > 0 => Status::Cracking,
+            _ => Status::Stable,
         }
     }
 }

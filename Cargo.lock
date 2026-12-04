@@ -1658,6 +1658,8 @@ dependencies = [
  "log",
  "pollster",
  "sim-core",
+ "sim-model",
+ "sim-ref",
  "wgpu",
  "winit",
 ]
@@ -1677,6 +1679,7 @@ dependencies = [
  "console_log",
  "log",
  "sim-core",
+ "sim-model",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

@@ -1,5 +1,6 @@
-// 2D MLS-MPM (Hu et al. 2018) with quadratic B-splines.
-// One substep = p2g → grid_update → g2p.
+// 2D MLS-MPM (Hu et al. 2018) with quadratic B-splines and a snow model:
+// Hencky elasticity + cohesive Modified Cam-Clay plasticity (Gaume et al. 2018).
+// One substep = p2g → grid_update → g2p. Mirrors sim-ref (f64) line for line.
 //
 // WGSL has no float atomics, so P2G scatters into fixed-point i32 atomics.
 // Masses are normalised by a reference particle mass via `fp_scale`, so the
@@ -16,9 +17,9 @@ struct SimParams {
     num_particles: u32,
     grid_w: u32,
     grid_h: u32,
-    mu: f32,
-    lambda: f32,
     friction: f32,
+    damping: f32,      // grid velocity factor per substep
+    plastic: u32,      // 0 during settling
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,
@@ -30,30 +31,149 @@ struct SimParams {
 // 3 per node: momentum x, momentum y, mass.
 @group(0) @binding(2) var<storage, read_write> grid_fixed: array<atomic<i32>>;
 @group(0) @binding(3) var<storage, read_write> grid_v: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read> materials: array<Material>;
+
+const SIG_MIN: f32 = 0.05;
+const SIG_MAX: f32 = 20.0;
 
 fn to_fixed(v: f32) -> i32 {
     return i32(round(v * P.fp_scale));
 }
 
-// Rotation part of the polar decomposition of a 2x2 matrix (closed form).
-fn polar_r(F: mat2x2<f32>) -> mat2x2<f32> {
-    // Column-major: F[col][row].
-    let a = F[0][0];
-    let c = F[0][1];
-    let b = F[1][0];
-    let d = F[1][1];
-    let theta = atan2(c - b, a + d);
-    let co = cos(theta);
-    let s = sin(theta);
-    return mat2x2<f32>(vec2<f32>(co, s), vec2<f32>(-s, co));
+fn rot(a: f32) -> mat2x2<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    // Columns: (c, s), (-s, c)  ==  row-major [[c, -s], [s, c]].
+    return mat2x2<f32>(vec2<f32>(c, s), vec2<f32>(-s, c));
 }
 
-// Kirchhoff stress of the fixed-corotated elastic model.
-fn kirchhoff(F: mat2x2<f32>) -> mat2x2<f32> {
-    let J = determinant(F);
-    let R = polar_r(F);
-    let vol = P.lambda * (J - 1.0) * J;
-    return 2.0 * P.mu * (F - R) * transpose(F) + mat2x2<f32>(vec2<f32>(vol, 0.0), vec2<f32>(0.0, vol));
+struct Svd {
+    U: mat2x2<f32>,
+    sig: vec2<f32>,
+    Vt: mat2x2<f32>,
+};
+
+// Closed-form 2x2 SVD (Blinn): F = U diag(sig) Vt. sig.y < 0 if det(F) < 0.
+fn svd2(F: mat2x2<f32>) -> Svd {
+    // Column-major: F[col][row]. Row-major entries a b / c d:
+    let a = F[0][0];
+    let b = F[1][0];
+    let c = F[0][1];
+    let d = F[1][1];
+    let e = 0.5 * (a + d);
+    let f = 0.5 * (a - d);
+    let g = 0.5 * (c + b);
+    let h = 0.5 * (c - b);
+    let q = sqrt(e * e + h * h);
+    let r = sqrt(f * f + g * g);
+    let a1 = atan2(g, f);
+    let a2 = atan2(h, e);
+    var out: Svd;
+    out.U = rot(0.5 * (a2 + a1));
+    out.sig = vec2<f32>(q + r, q - r);
+    out.Vt = rot(0.5 * (a2 - a1));
+    return out;
+}
+
+fn hencky(sig: vec2<f32>) -> vec2<f32> {
+    return log(clamp(abs(sig), vec2<f32>(SIG_MIN), vec2<f32>(SIG_MAX)));
+}
+
+// U diag(d) Uᵀ
+fn sym_from_principal(U: mat2x2<f32>, d: vec2<f32>) -> mat2x2<f32> {
+    let ud = mat2x2<f32>(U[0] * d.x, U[1] * d.y);
+    return ud * transpose(U);
+}
+
+fn kirchhoff(F: mat2x2<f32>, m: Material) -> mat2x2<f32> {
+    let s = svd2(F);
+    let eps = hencky(s.sig);
+    let tr = eps.x + eps.y;
+    return sym_from_principal(s.U, 2.0 * m.mu * eps + vec2<f32>(m.lambda * tr));
+}
+
+fn consolidation(alpha: f32, m: Material) -> f32 {
+    return m.kappa * sinh(m.xi * max(-alpha, 0.0));
+}
+
+fn yield_fn(p: f32, q: f32, p0: f32, m: Material) -> f32 {
+    return (1.0 + 2.0 * m.beta) * q * q + m.friction_m * m.friction_m * (p + m.beta * p0) * (p - p0);
+}
+
+// Closest point on (x/A)² + (y/B)² = 1 to an outside point (u, v), u, v ≥ 0.
+fn closest_on_ellipse(A: f32, B: f32, u: f32, v: f32) -> vec2<f32> {
+    let a2 = A * A;
+    let b2 = B * B;
+    var t = max(A * u - a2, B * v - b2);
+    for (var i = 0; i < 16; i++) {
+        let pa = A * u / (t + a2);
+        let pb = B * v / (t + b2);
+        let g = pa * pa + pb * pb - 1.0;
+        let dg = -2.0 * (pa * pa / (t + a2) + pb * pb / (t + b2));
+        if abs(g) < 1e-6 || dg == 0.0 {
+            break;
+        }
+        t -= g / dg;
+    }
+    return vec2<f32>(a2 * u / (t + a2), b2 * v / (t + b2));
+}
+
+// Energy-norm closest point on the yield surface (associative flow). Returns (p, q).
+fn project(p: f32, q: f32, p0: f32, m: Material) -> vec2<f32> {
+    if p0 <= 1e-6 {
+        return vec2<f32>(0.0);
+    }
+    let s1 = sqrt(2.0 * m.kappa);
+    let s2 = sqrt(6.0 * m.mu);
+    let pc = 0.5 * p0 * (1.0 - m.beta);
+    let a = 0.5 * p0 * (1.0 + m.beta);
+    let b = m.friction_m * a / sqrt(1.0 + 2.0 * m.beta);
+    let y0 = (p - pc) / s1;
+    let x = closest_on_ellipse(a / s1, b / s2, abs(y0), q / s2);
+    return vec2<f32>(pc + sign(y0) * x.x * s1, x.y * s2);
+}
+
+// Plastic return mapping. Updates F (elastic), alpha and damage in place.
+fn return_map(p: ptr<function, Particle>, m: Material) {
+    let s = svd2((*p).F);
+    let eps = hencky(s.sig);
+    let tr = eps.x + eps.y;
+    let pressure = -m.kappa * tr;
+    let dev = eps - vec2<f32>(0.5 * tr);
+    let dev_norm = length(dev);
+    let q = sqrt(1.5) * 2.0 * m.mu * dev_norm;
+
+    var eps_new: vec2<f32>;
+    if (*p).damage >= 1.0 {
+        // Granular: cohesionless Drucker–Prager cone, volume-preserving in shear.
+        if pressure <= 0.0 {
+            eps_new = vec2<f32>(0.0); // no tensile strength: stress-free
+        } else if q > m.m_res * pressure {
+            eps_new = dev * (m.m_res * pressure / q) + vec2<f32>(0.5 * tr);
+        } else {
+            return;
+        }
+    } else {
+        let p0 = consolidation((*p).alpha, m) * (1.0 - (*p).damage);
+        if yield_fn(pressure, q, p0, m) <= 0.0 {
+            return;
+        }
+        let pq = project(pressure, q, p0, m);
+        let tr_new = -pq.x / m.kappa;
+        var k = 0.0;
+        if dev_norm > 1e-12 {
+            k = pq.y / q;
+        }
+        eps_new = dev * k + vec2<f32>(0.5 * tr_new);
+        (*p).damage = min((*p).damage + length(eps - eps_new) / m.soften, 1.0);
+    }
+    (*p).alpha += tr - (eps_new.x + eps_new.y);
+
+    var sig_new = exp(eps_new);
+    if s.sig.y < 0.0 {
+        sig_new.y = -sig_new.y;
+    }
+    (*p).F = mat2x2<f32>(s.U[0] * sig_new.x, s.U[1] * sig_new.y) * s.Vt;
 }
 
 fn weights(fx: vec2<f32>) -> array<vec2<f32>, 3> {
@@ -70,14 +190,19 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let p = particles[i];
+    if p.material == DEAD {
+        return;
+    }
+    let m = materials[p.material];
+    let mass = p.vol0 * m.density;
     let xg = p.x * P.inv_dx;
     let base = vec2<i32>(floor(xg - 0.5));
     let fx = xg - vec2<f32>(base);
     var w = weights(fx);
 
-    let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * kirchhoff(p.F);
-    let affine = stress + p.mass * p.C;
-    let mv = p.mass * p.v;
+    let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * kirchhoff(p.F, m);
+    let affine = stress + mass * p.C;
+    let mv = mass * p.v;
 
     for (var gx = 0; gx < 3; gx++) {
         for (var gy = 0; gy < 3; gy++) {
@@ -91,7 +216,7 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
             let idx = (u32(node.y) * P.grid_w + u32(node.x)) * 3u;
             atomicAdd(&grid_fixed[idx], to_fixed(mom.x));
             atomicAdd(&grid_fixed[idx + 1u], to_fixed(mom.y));
-            atomicAdd(&grid_fixed[idx + 2u], to_fixed(weight * p.mass));
+            atomicAdd(&grid_fixed[idx + 2u], to_fixed(weight * mass));
         }
     }
 }
@@ -110,7 +235,7 @@ fn grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
     if m > 0 {
         // Fixed-point scale cancels in the ratio.
         v = vec2<f32>(f32(mx), f32(my)) / f32(m);
-        v += P.dt * P.gravity;
+        v = (v + P.dt * P.gravity) * P.damping;
 
         let ix = n % P.grid_w;
         let iy = n / P.grid_w;
@@ -143,6 +268,9 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var p = particles[i];
+    if p.material == DEAD {
+        return;
+    }
     let xg = p.x * P.inv_dx;
     let base = vec2<i32>(floor(xg - 0.5));
     let fx = xg - vec2<f32>(base);
@@ -173,5 +301,8 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
     p.x = clamp(p.x, lo, hi);
     let identity = mat2x2<f32>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
     p.F = (identity + P.dt * new_c) * p.F;
+    if P.plastic != 0u {
+        return_map(&p, materials[p.material]);
+    }
     particles[i] = p;
 }

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 sim-core = { path = "../sim-core" }
+sim-model = { path = "../sim-model" }
+sim-ref = { path = "../sim-ref" }
 wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
 winit.workspace = true
 pollster.workspace = true

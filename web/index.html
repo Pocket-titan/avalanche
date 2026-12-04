@@ -8,6 +8,13 @@
   </head>
   <body>
     <canvas id="sim"></canvas>
+    <div id="brush-outline" hidden></div>
+
+    <div id="status" class="panel">
+      <div id="status-title">Settling…</div>
+      <div id="status-detail"></div>
+      <div id="settle-bar"><div id="settle-fill"></div></div>
+    </div>
 
     <aside class="panel" id="stats">
       <div class="title">Avalanche Simulator</div>
@@ -19,6 +26,9 @@
         <dt>Grid</dt><dd id="grid">–</dd>
         <dt>Substeps</dt><dd id="substeps">–</dd>
         <dt>Sim time</dt><dd id="sim-time">–</dd>
+        <dt>Slab moving</dt><dd id="slab-moving">–</dd>
+        <dt>Weak layer failed</dt><dd id="weak-failed">–</dd>
+        <dt>Max speed</dt><dd id="max-speed">–</dd>
         <dt>Adapter</dt><dd id="adapter">–</dd>
       </dl>
     </aside>
@@ -28,29 +38,51 @@
         <button id="pause" title="Space">Pause</button>
         <button id="reset" title="R">Reset</button>
       </div>
+
+      <div class="section">Saw</div>
+      <label class="check">
+        <input id="weak-only" type="checkbox" /> Weak layer only (saw test)
+      </label>
+      <label>
+        <span class="row">Brush size <output id="brush-value"></output></span>
+        <input id="brush" type="range" min="0.05" max="0.5" step="0.01" value="0.12" />
+      </label>
+      <p class="hint">Drag to cut. Hold still to cut deeper.</p>
+
+      <div class="section">Snowpack <span class="hint">(rebuilds)</span></div>
       <label>
         <span class="row">Slope angle <output id="slope-value"></output></span>
         <input id="slope" type="range" min="20" max="55" step="0.5" value="38" />
       </label>
       <label>
-        <span class="row">Ground friction <output id="friction-value"></output></span>
-        <input id="friction" type="range" min="0" max="1" step="0.01" value="0.2" />
+        <span class="row">Weak layer strength <output id="weak-value"></output></span>
+        <input id="weak" type="range" min="4" max="30" step="0.5" value="12" />
       </label>
       <label>
-        <span class="row">Resolution <output id="quality-value"></output></span>
+        <span class="row">Slab thickness <output id="slab-value"></output></span>
+        <input id="slab" type="range" min="0.4" max="2" step="0.05" value="1" />
+      </label>
+      <label>
+        <span class="row">Resolution</span>
         <select id="quality">
-          <option value="0.2">Low (dx 0.20 m)</option>
           <option value="0.1" selected>Medium (dx 0.10 m)</option>
           <option value="0.07">High (dx 0.07 m)</option>
           <option value="0.05">Ultra (dx 0.05 m)</option>
         </select>
       </label>
+
+      <div class="section">View</div>
+      <label>
+        <span class="row">Colour</span>
+        <select id="color-mode">
+          <option value="0">Layers</option>
+          <option value="1">Speed</option>
+          <option value="2">Damage / compaction</option>
+        </select>
+      </label>
       <label>
         <span class="row">Speed <output id="speed-value"></output></span>
         <input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" />
-      </label>
-      <label class="check">
-        <input id="color-speed" type="checkbox" /> Colour by speed
       </label>
     </aside>
 

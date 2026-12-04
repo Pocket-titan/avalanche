@@ -42,9 +42,27 @@ struct Particle {
     x: vec2<f32>,
     v: vec2<f32>,
     C: mat2x2<f32>,   // APIC affine velocity
-    F: mat2x2<f32>,   // deformation gradient
-    mass: f32,
+    F: mat2x2<f32>,   // elastic deformation gradient
     vol0: f32,
-    material: u32,
-    damage: f32,
+    material: u32,    // index into the material table, or DEAD
+    alpha: f32,       // log of plastic volume change (hardening state)
+    damage: f32,      // 0 = intact, 1 = granular debris
+};
+
+const DEAD: u32 = 0xffffffffu;
+
+// 48 bytes; matches `GpuMaterial` in solver.rs.
+struct Material {
+    mu: f32,
+    lambda: f32,
+    density: f32,
+    friction_m: f32,  // M: slope of the critical state line
+    beta: f32,        // cohesion ratio
+    xi: f32,          // hardening factor
+    kappa: f32,       // 2D bulk modulus (also the hardening modulus)
+    alpha0: f32,      // initial alpha (for visualisation)
+    soften: f32,      // plastic strain from intact to fully damaged
+    m_res: f32,       // Drucker–Prager slope of the damaged (granular) material
+    _pad0: f32,
+    _pad1: f32,
 };

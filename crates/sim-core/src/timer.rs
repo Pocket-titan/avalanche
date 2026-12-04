@@ -85,10 +85,7 @@ impl GpuTimer {
             }
         }
         self.used = 0;
-        self.current = self
-            .slots
-            .iter()
-            .position(|s| s.state.load(Ordering::Acquire) == FREE);
+        self.current = self.slots.iter().position(|s| s.state.load(Ordering::Acquire) == FREE);
     }
 
     /// Timestamp writes for a compute pass (None if timing is unavailable this frame).
@@ -141,11 +138,9 @@ impl GpuTimer {
         slot.len = self.used as u64 * 16;
         slot.state.store(PENDING, Ordering::Release);
         let state = slot.state.clone();
-        slot.buffer
-            .slice(..slot.len)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                state.store(if res.is_ok() { MAPPED } else { FREE }, Ordering::Release);
-            });
+        slot.buffer.slice(..slot.len).map_async(wgpu::MapMode::Read, move |res| {
+            state.store(if res.is_ok() { MAPPED } else { FREE }, Ordering::Release);
+        });
     }
 
     pub fn last_ms(&self) -> Option<f32> {

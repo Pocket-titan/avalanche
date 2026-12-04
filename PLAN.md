@@ -45,7 +45,7 @@ Priorities, in order: **1. performance, 2. physical accuracy/realism, 3. visuals
 ```
 avalanche-simulator/
 ├── crates/
-│   ├── sim-model/       # Pure Rust: terrain, materials, scene setup, time step (shared by GPU + CPU solvers)
+│   ├── sim-model/       # Pure Rust: terrain, snow materials, layered scene, time step, settling schedule
 │   ├── sim-core/        # Rust: wgpu device setup, buffers, WGSL shaders, step loop, renderer
 │   │   └── shaders/     # *.wgsl (p2g, grid_update, g2p, render)
 │   ├── sim-ref/         # Rust: CPU reference MPM solver (f64), for validating the GPU solver
@@ -72,17 +72,25 @@ sim.stats();                     // fps, particle count, substeps, released mass
 - **Solver:** MLS-MPM with quadratic B-spline weights and an APIC-style affine velocity field.
 - **P2G scatter:** WGSL has no float atomics, so use **fixed-point `atomic<i32>`** for grid
   mass and momentum (as in WebGPU-Ocean). Particle sorting/binning is a later optimisation.
-- **Constitutive models (staged):**
-  1. Fixed-corotated elasticity, to validate the solver.
-  2. **Cohesive modified Cam-clay with softening** (Gaume et al. 2018), for the slab and the weak layer.
-  3. Drucker-Prager-like flow behaviour once snow is fully fluidised.
-- **Snowpack:** layers, each with density, cohesion, friction angle, and stiffness. Initially a
-  **slab** on top of a **weak layer** on top of a **base**.
-- **Weak layer:** it can't be resolved at real thickness (mm–cm), so model it as a thin
-  band of particles with calibrated low cohesion and strong softening (collapse).
-- **Triggering:** a cut damages the weak layer (reduces cohesion/hardening along the path). If
-  the cut exceeds the critical length, the crack propagates on its own. Holding the pointer
-  increases damage depth over time.
+- **Constitutive model** (implemented, Phase 2):
+  - Hencky (log-strain) elasticity via closed-form 2×2 SVD.
+  - **Cohesive Modified Cam-Clay** yield surface `(1+2β)q² + M²(p+βp0)(p−p0) ≤ 0`
+    (Gaume et al. 2018) with hardening `p0 = K·sinh(ξ·max(−α,0))`, α = log J_plastic.
+    Return mapping = energy-norm closest point (associative): low-pressure failure dilates and
+    softens, high-pressure failure compacts and hardens (collapse).
+  - **Damage** D accumulates with plastic strain (per-material softening strain) and scales the
+    Cam-Clay strength by (1−D). Fully damaged snow becomes **cohesionless granular debris**
+    (Drucker–Prager cone `q ≤ M_res·p`, residual friction angle; stress-free in tension).
+    This stage was needed: without it, failed weak-layer snow either re-hardened and re-cohered,
+    or became a void the slab collapsed onto, and nothing ever slid.
+- **Snowpack:** base / weak layer / slab, each with its own material (`sim-model::presets`).
+- **Weak layer:** modelled as a **0.3 m weak zone** (≥ 3 cells at dx 0.1). At 1 cell thick,
+  MPM's grid coupling glued the slab to the base across a sawn gap and the layer could not
+  localise shear. Thinner at higher resolution is possible but needs re-calibration.
+- **Settling:** the snowpack starts stress-free; the first 2 s ramp gravity up with damping and
+  plasticity off, then the settled state becomes the reset snapshot.
+- **Triggering:** the saw removes particles under the brush (optionally weak layer only, like a
+  PST). Holding the pointer grows the brush.
 - **Time step:** CFL- and elastic-wave-limited. Real snow stiffness (MPa) forces tiny steps, so
   stiffness scaling is a **quality knob** with its effect on accuracy documented (it slows crack speed).
 - **Boundaries:** terrain as an SDF/heightfield collider with Coulomb friction; the domain is
@@ -91,6 +99,20 @@ sim.stats();                     // fps, particle count, substeps, released mass
 ### Validation (what "accurate" means here)
 
 - Reproduce **Propagation Saw Test critical cut lengths** from the literature, in 2D.
+  Status (Phase 2, `sim-native --pst <weak_p0_kPa> <slope>`; 38°, 1 m slab, dx 0.1, 4 s per run):
+
+  | weak p0 | behaviour |
+  |---|---|
+  | 6 kPa | spontaneous release (no trigger needed) |
+  | 10 kPa | stable; any cut ≥ 0.1 m releases the slab |
+  | 12 kPa (default) | critical cut ≈ 0.5–1 m |
+  | 14 kPa | ≈ 2 m (propagates), release from 4 m |
+  | 16 kPa | 2–4 m propagates, slab holds |
+  | 20 kPa | stable even with an 8 m cut |
+  | 10 kPa at **28°** | cracks propagate (up to 45% of the weak layer) but **no slide**: below the 30° residual friction |
+
+  Field PSTs typically give 0.2–0.6 m; the default sits in the right order of magnitude.
+  Not yet compared quantitatively (p0 is not directly the field shear strength).
 - Crack propagation speed in the right range (tens of m/s).
 - Later: compare runout against **AvaFrame** (open-source depth-averaged model) on the same terrain.
 - GPU solver matches the `sim-ref` CPU solver within tolerance on small scenes (automated test).
@@ -146,12 +168,24 @@ Still to do on integrated laptop GPUs: run the benchmark on one.
 - [x] Reset via initial-state buffer copy.
 - [x] Benchmark: particles × substeps at 60 fps on an integrated GPU.
 
-### Phase 2 — Snow physics in 2D
-- [ ] Cohesive Cam-clay with softening; per-particle material parameters.
-- [ ] Layered snowpack generator (slab / weak layer / base) with UI controls.
-- [ ] Pointer cut: drag along the weak layer to saw; hold to deepen.
-- [ ] Critical cut length emerges; validate against PST literature values.
-- [ ] Visualise damage, stress, velocity; release detection and stats.
+### Phase 2 — Snow physics in 2D ✅
+Saw cuts propagate into slab avalanches with an emergent critical cut length (see Validation).
+GPU matches the f64 CPU reference through settling + cut + plastic failure (< 1.5 mm; plastic
+state differs on < 0.1% of particles, all at the failure threshold). Default scene: 47k particles,
+2.2 ms GPU per 60 Hz frame on M5 Pro (dx 0.05: 189k particles, 27 ms → needs a sparse grid).
+
+Known limitations / follow-ups:
+- The left domain wall holds up the top of the slab, so the upper slab never releases. Use an
+  open/periodic upslope boundary, or start the snowpack below the wall.
+- Stiffness is ~10–50× softer than real snow (time-step budget), which slows crack speed;
+  measure crack speed and expose stiffness as a quality knob.
+- The weak zone is 0.3 m; recalibrate if made thinner at high resolution.
+- Native app has no mouse cutting yet (use the web UI or `--pst`).
+- [x] Cohesive Cam-clay with softening; per-particle material parameters.
+- [x] Layered snowpack generator (slab / weak layer / base) with UI controls.
+- [x] Pointer cut: drag along the weak layer to saw; hold to deepen.
+- [x] Critical cut length emerges; validate against PST literature values.
+- [x] Visualise damage, stress, velocity; release detection and stats.
 
 ### Phase 3 — 3D
 - [ ] Port the solver to 3D (sparse/bounded grid; memory budget for integrated GPUs).

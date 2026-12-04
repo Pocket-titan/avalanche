@@ -5,7 +5,7 @@ struct View {
     extent: vec2<f32>,      // world size of the screen
     resolution: vec2<f32>,
     point_size: f32,        // particle sprite diameter (m)
-    color_mode: u32,        // 0 = snow, 1 = speed
+    color_mode: u32,        // 0 = layers, 1 = speed, 2 = softening
     terrain: Terrain,
     domain: vec2<f32>,
     _pad: vec2<f32>,
@@ -13,6 +13,7 @@ struct View {
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> particles: array<Particle>;
+@group(0) @binding(2) var<storage, read> materials: array<Material>;
 
 fn world_to_clip(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>((p - view.origin) / view.extent * 2.0 - 1.0, 0.0, 1.0);
@@ -64,9 +65,33 @@ fn bg_fs(in: BgOut) -> @location(0) vec4<f32> {
 struct PtOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local: vec2<f32>,
-    @location(1) speed: f32,
-    @location(2) shade: f32,
+    @location(1) color: vec3<f32>,
 };
+
+const LAYER_COLORS = array<vec3<f32>, 3>(
+    vec3<f32>(0.70, 0.76, 0.86),  // base: dense, blue-grey
+    vec3<f32>(0.78, 0.45, 0.72),  // weak layer: highlighted
+    vec3<f32>(0.96, 0.97, 1.00),  // slab
+);
+
+fn particle_color(p: Particle) -> vec3<f32> {
+    switch view.color_mode {
+        case 1u: {
+            let t = clamp(length(p.v) / 15.0, 0.0, 1.0);
+            return mix(vec3<f32>(0.25, 0.45, 0.85), vec3<f32>(1.0, 0.55, 0.15), t);
+        }
+        case 2u: {
+            // Red = damaged (fractured → granular), blue = compacted (hardened).
+            let base = vec3<f32>(0.85, 0.87, 0.9);
+            let compaction = clamp((materials[p.material].alpha0 - p.alpha) / 0.05, 0.0, 1.0);
+            let c = mix(base, vec3<f32>(0.15, 0.35, 0.9), compaction);
+            return mix(c, vec3<f32>(0.9, 0.12, 0.08), p.damage);
+        }
+        default: {
+            return LAYER_COLORS[min(p.material, 2u)];
+        }
+    }
+}
 
 @vertex
 fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PtOut {
@@ -75,13 +100,15 @@ fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Pt
         vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
     );
     let p = particles[ii];
-    let c = corners[vi];
     var out: PtOut;
+    if p.material == DEAD {
+        out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); // outside the clip volume
+        return out;
+    }
+    let c = corners[vi];
     out.pos = world_to_clip(p.x + c * (0.5 * view.point_size));
     out.local = c;
-    out.speed = length(p.v);
-    // Subtle depth-into-slab shading using distance to terrain.
-    out.shade = clamp(terrain_sdf(view.terrain, p.x), 0.0, 1.5) / 1.5;
+    out.color = particle_color(p);
     return out;
 }
 
@@ -90,10 +117,5 @@ fn pt_fs(in: PtOut) -> @location(0) vec4<f32> {
     if dot(in.local, in.local) > 1.0 {
         discard;
     }
-    var col = mix(vec3<f32>(0.80, 0.85, 0.93), vec3<f32>(0.97, 0.98, 1.0), in.shade);
-    if view.color_mode == 1u {
-        let t = clamp(in.speed / 15.0, 0.0, 1.0);
-        col = mix(vec3<f32>(0.25, 0.45, 0.85), vec3<f32>(1.0, 0.55, 0.15), t);
-    }
-    return vec4<f32>(col, 1.0);
+    return vec4<f32>(in.color, 1.0);
 }

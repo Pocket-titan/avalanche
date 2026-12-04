@@ -268,8 +268,18 @@ Visual fixes:
 Typical frame (M5 Pro, Chrome, 1800×1143, stable 3D default): ~12.5 ms GPU = sim 3.7 + shadow 1.1 +
 scene 0.5 + particles 2.0 + blur 3.3 + composite 2.0 (+ powder ~1.6 while flowing).
 
+Lighting fixes (after user feedback: "super long shadows on small particles"):
+- The sun shone from the uphill side and grazed the 42° slope at ~14°, so every surface bump
+  cast a streak. Now it shines onto the slope face from downslope and slightly across,
+  ~41° above the slope; snow sun intensity lowered so the relief isn't washed out.
+- Fully damaged debris moving faster than 1.5 m/s no longer casts shadows (airborne spray is
+  translucent); the intact sliding slab still does. Particle shadow casters are drawn at
+  ~70% of the visible sprite size, and shadows use a 12-tap Poisson disc (~6 cm), so specks
+  only darken partially.
+
 Follow-ups:
 - Render-scale option and half-resolution blur for integrated GPUs.
+- Airborne debris could cast a faint, translucent shadow (opacity/deep shadow map) instead of none.
 - Snow surface at the box walls is smoothed like the top surface; a dedicated strata cutaway
   shader would read more like a geological section.
 - Powder is a visual effect only (no suspension-layer physics).

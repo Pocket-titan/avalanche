@@ -547,7 +547,10 @@ impl Renderer3 {
         let (right, up, eye) = cam.basis();
         let spacing = scene.config.dx / scene.config.ppc_axis as f32;
         let half_w = cam.half_height * aspect;
-        let light = normalize([-0.45, 0.75, 0.5]);
+        // Sun on the downslope side and a little across, shining onto the slope face: ~41°
+        // above a 42° slope (enough relief without long streaks; from the uphill side it
+        // grazed the slope at ~14° and every bump cast a long shadow).
+        let light = normalize([0.1, 0.8, 0.6]);
         let lr = normalize(cross([0.0, 1.0, 0.0], light));
         let lu = cross(light, lr);
         let d = scene.config.domain;

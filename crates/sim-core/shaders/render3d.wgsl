@@ -78,16 +78,22 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
         return 1.0;
     }
-    let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    // 12-tap Poisson disc, ~3 texels (≈6 cm) wide: soft edges, and specks smaller than the
+    // disc only darken partially instead of casting crisp lines.
+    let texel = 3.0 / vec2<f32>(textureDimensions(shadow_map));
     var sum = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let o = vec2<f32>(f32(x), f32(y)) * texel;
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o, c.z - 0.0015);
-        }
+    for (var i = 0; i < 12; i++) {
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + POISSON[i] * texel, c.z - 0.0015);
     }
-    return sum / 9.0;
+    return sum / 12.0;
 }
+
+const POISSON = array<vec2<f32>, 12>(
+    vec2<f32>(-0.326, -0.406), vec2<f32>(-0.840, -0.074), vec2<f32>(-0.696, 0.457),
+    vec2<f32>(-0.203, 0.621), vec2<f32>(0.962, -0.195), vec2<f32>(0.473, -0.480),
+    vec2<f32>(0.519, 0.767), vec2<f32>(0.185, -0.893), vec2<f32>(0.507, 0.064),
+    vec2<f32>(0.896, 0.412), vec2<f32>(-0.322, -0.933), vec2<f32>(-0.792, -0.598),
+);
 
 // Filmic tone curve (ACES fit). Output stays linear; the sRGB target encodes it.
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
@@ -217,11 +223,15 @@ fn shadow_wall_vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32
 @vertex
 fn shadow_particle_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> {
     let p = particles[ii];
-    if p.material == DEAD {
+    // Loose debris in flight is a thin, translucent spray in reality: it shouldn't cast hard
+    // shadows. Intact snow (including the sliding slab) still does.
+    let airborne = p.damage >= 1.0 && length(p.v) > 1.5;
+    if p.material == DEAD || airborne {
         return vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     let c = QUAD[vi] * 2.0 - 1.0;
-    let r = 0.5 * view.point_size;
+    // Slightly smaller than the visible sprite so the surface doesn't self-shadow its bumps.
+    let r = 0.35 * view.point_size;
     let lr = normalize(view.light_right_s);
     let lu = normalize(view.light_up_s);
     return to_light_clip(p.x + (lr * c.x + lu * c.y) * r);
@@ -411,7 +421,8 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     // Shadowed snow is lit by the blue sky and glows slightly blue from scattering.
     let sky = SKY * (0.55 + 0.45 * n.y);
     let scatter = vec3<f32>(0.70, 0.82, 1.0) * 0.18 * (1.0 - vis * max(ndl, 0.0));
-    var c = albedo * (SUN * 1.9 * diffuse + sky * 0.75 + scatter);
+    // Kept below tone-curve saturation so the surface relief stays visible.
+    var c = albedo * (SUN * 1.35 * diffuse + sky * 0.6 + scatter);
 
     // Broad soft highlight + sparse sparkle glints (ice crystals catching the sun).
     let h = normalize(view.light + view.eye);

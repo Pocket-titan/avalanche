@@ -1640,8 +1640,15 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "log",
+ "pollster",
+ "sim-model",
+ "sim-ref",
  "wgpu",
 ]
+
+[[package]]
+name = "sim-model"
+version = "0.1.0"
 
 [[package]]
 name = "sim-native"
@@ -1658,6 +1665,9 @@ dependencies = [
 [[package]]
 name = "sim-ref"
 version = "0.1.0"
+dependencies = [
+ "sim-model",
+]
 
 [[package]]
 name = "sim-wasm"

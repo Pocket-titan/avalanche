@@ -4,4 +4,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+# CPU reference MLS-MPM solver in f64. Deliberately simple and unoptimised:
+# it exists to validate the GPU solver, not to be fast.
 [dependencies]
+sim-model = { path = "../sim-model" }

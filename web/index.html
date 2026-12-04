@@ -13,16 +13,44 @@
       <div class="title">Avalanche Simulator</div>
       <dl>
         <dt>FPS</dt><dd id="fps">–</dd>
-        <dt>Frame</dt><dd id="frame-ms">–</dd>
         <dt>GPU</dt><dd id="gpu-ms">–</dd>
+        <dt>CPU</dt><dd id="cpu-ms">–</dd>
+        <dt>Particles</dt><dd id="particles">–</dd>
+        <dt>Grid</dt><dd id="grid">–</dd>
+        <dt>Substeps</dt><dd id="substeps">–</dd>
+        <dt>Sim time</dt><dd id="sim-time">–</dd>
         <dt>Adapter</dt><dd id="adapter">–</dd>
       </dl>
     </aside>
 
     <aside class="panel" id="controls">
+      <div class="buttons">
+        <button id="pause" title="Space">Pause</button>
+        <button id="reset" title="R">Reset</button>
+      </div>
       <label>
-        Slope angle <span id="slope-value">38°</span>
+        <span class="row">Slope angle <output id="slope-value"></output></span>
         <input id="slope" type="range" min="20" max="55" step="0.5" value="38" />
+      </label>
+      <label>
+        <span class="row">Ground friction <output id="friction-value"></output></span>
+        <input id="friction" type="range" min="0" max="1" step="0.01" value="0.2" />
+      </label>
+      <label>
+        <span class="row">Resolution <output id="quality-value"></output></span>
+        <select id="quality">
+          <option value="0.2">Low (dx 0.20 m)</option>
+          <option value="0.1" selected>Medium (dx 0.10 m)</option>
+          <option value="0.07">High (dx 0.07 m)</option>
+          <option value="0.05">Ultra (dx 0.05 m)</option>
+        </select>
+      </label>
+      <label>
+        <span class="row">Speed <output id="speed-value"></output></span>
+        <input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" />
+      </label>
+      <label class="check">
+        <input id="color-speed" type="checkbox" /> Colour by speed
       </label>
     </aside>
 

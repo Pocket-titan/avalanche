@@ -8,3 +8,9 @@ license.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 log.workspace = true
+sim-model = { path = "../sim-model" }
+
+[dev-dependencies]
+sim-ref = { path = "../sim-ref" }
+pollster.workspace = true
+wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }

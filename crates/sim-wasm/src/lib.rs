@@ -11,6 +11,27 @@ fn start() {
     let _ = console_log::init_with_level(log::Level::Info);
 }
 
+/// Snapshot of per-frame statistics.
+#[wasm_bindgen]
+#[derive(Clone, Copy)]
+pub struct Stats {
+    /// GPU ms of the last measured frame, NaN if timestamps are unavailable.
+    #[wasm_bindgen(js_name = gpuMs)]
+    pub gpu_ms: f32,
+    pub particles: u32,
+    #[wasm_bindgen(js_name = gridW)]
+    pub grid_w: u32,
+    #[wasm_bindgen(js_name = gridH)]
+    pub grid_h: u32,
+    pub substeps: u32,
+    /// Solver time step in ms.
+    #[wasm_bindgen(js_name = dtMs)]
+    pub dt_ms: f32,
+    #[wasm_bindgen(js_name = simTime)]
+    pub sim_time: f32,
+    pub throttled: bool,
+}
+
 #[wasm_bindgen]
 pub struct Simulator {
     inner: sim_core::Simulator,
@@ -33,7 +54,7 @@ impl Simulator {
         Ok(Simulator { inner })
     }
 
-    /// Advance by `dt` seconds and render.
+    /// Advance by `dt` real seconds and render.
     pub fn frame(&mut self, dt: f32) {
         self.inner.frame(dt);
     }
@@ -43,22 +64,75 @@ impl Simulator {
         self.inner.resize(width, height);
     }
 
-    #[wasm_bindgen(js_name = setSlopeDeg)]
-    pub fn set_slope_deg(&mut self, deg: f32) {
-        let mut p = self.inner.params();
-        p.slope_deg = deg.clamp(0.0, 60.0);
-        self.inner.set_params(p);
+    pub fn reset(&mut self) {
+        self.inner.reset();
     }
 
-    /// GPU time of the last measured frame in ms, or NaN if timestamps are unavailable.
-    #[wasm_bindgen(js_name = gpuMs)]
-    pub fn gpu_ms(&self) -> f32 {
-        self.inner.stats().gpu_ms.unwrap_or(f32::NAN)
+    #[wasm_bindgen(js_name = setPaused)]
+    pub fn set_paused(&mut self, paused: bool) {
+        self.inner.set_paused(paused);
+    }
+
+    /// Slope angle in degrees. Rebuilds the scene.
+    #[wasm_bindgen(js_name = setSlopeDeg)]
+    pub fn set_slope_deg(&mut self, deg: f32) {
+        let mut c = self.inner.config();
+        c.slope_deg = deg.clamp(15.0, 60.0);
+        self.inner.set_config(c);
+    }
+
+    /// Grid cell size in metres (quality). Rebuilds the scene.
+    #[wasm_bindgen(js_name = setCellSize)]
+    pub fn set_cell_size(&mut self, dx: f32) {
+        let mut c = self.inner.config();
+        c.dx = dx.clamp(0.03, 0.5);
+        self.inner.set_config(c);
+    }
+
+    /// Snow–ground Coulomb friction coefficient. Rebuilds the scene.
+    #[wasm_bindgen(js_name = setFriction)]
+    pub fn set_friction(&mut self, mu: f32) {
+        let mut c = self.inner.config();
+        c.friction = mu.clamp(0.0, 2.0);
+        self.inner.set_config(c);
+    }
+
+    /// 0 = snow, 1 = speed.
+    #[wasm_bindgen(js_name = setColorMode)]
+    pub fn set_color_mode(&mut self, mode: u32) {
+        self.inner.set_color_mode(if mode == 1 {
+            sim_core::ColorMode::Speed
+        } else {
+            sim_core::ColorMode::Snow
+        });
+    }
+
+    #[wasm_bindgen(js_name = setTimeScale)]
+    pub fn set_time_scale(&mut self, scale: f32) {
+        self.inner.time_scale = scale.clamp(0.0, 4.0);
+    }
+
+    pub fn stats(&self) -> Stats {
+        let s = self.inner.stats();
+        Stats {
+            gpu_ms: s.gpu_ms.unwrap_or(f32::NAN),
+            particles: s.particles,
+            grid_w: s.grid[0],
+            grid_h: s.grid[1],
+            substeps: s.substeps,
+            dt_ms: s.dt * 1e3,
+            sim_time: s.sim_time,
+            throttled: s.throttled,
+        }
     }
 
     #[wasm_bindgen(js_name = adapterName)]
     pub fn adapter_name(&self) -> String {
         let info = self.inner.adapter_info();
-        if info.name.is_empty() { format!("{:?}", info.backend) } else { info.name.clone() }
+        if info.name.is_empty() {
+            format!("{:?}", info.backend)
+        } else {
+            info.name.clone()
+        }
     }
 }

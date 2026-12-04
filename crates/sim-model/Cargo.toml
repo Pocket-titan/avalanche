@@ -1,0 +1,9 @@
+[package]
+name = "sim-model"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Pure-Rust scene description shared by the GPU solver (sim-core) and the
+# CPU reference solver (sim-ref): terrain, materials, initial particles, time step.
+[dependencies]

@@ -11,6 +11,11 @@ MLS-MPM on the GPU (WebGPU) with Rust + `wgpu`, and a TypeScript UI. See [PLAN.m
 - Optional: `wasm-opt` (binaryen), used by release builds when present
 - A WebGPU-capable browser (recent Chrome, Edge, Safari)
 
+## Controls
+
+Space = pause/play, R = reset. Sliders for slope angle, ground friction, resolution and speed.
+Native app: C toggles colour-by-speed.
+
 ## Run
 
 ```sh
@@ -20,8 +25,11 @@ cd web && npm install && npm run dev
 # Native window (same sim-core, Metal/Vulkan/DX12)
 cargo run -p sim-native
 
-# Tests
-cargo test --workspace
+# Tests (includes GPU-vs-CPU solver comparison; skipped if no GPU is available)
+cargo test --workspace --release
+
+# Headless solver benchmark
+cargo run -p sim-native --release -- --bench
 
 # Production web build -> web/dist
 cd web && npm run build
@@ -31,6 +39,7 @@ cd web && npm run build
 
 | Path | What |
 |---|---|
+| `crates/sim-model` | Terrain, materials, scene setup, time step (pure Rust, shared) |
 | `crates/sim-core` | GPU setup, solver (WGSL in `shaders/`), rendering, GPU timing |
 | `crates/sim-ref` | CPU reference solver for validating the GPU solver |
 | `crates/sim-native` | Native winit runner |

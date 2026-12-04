@@ -175,8 +175,10 @@ state differs on < 0.1% of particles, all at the failure threshold). Default sce
 2.2 ms GPU per 60 Hz frame on M5 Pro (dx 0.05: 189k particles, 27 ms → needs a sparse grid).
 
 Known limitations / follow-ups:
-- The left domain wall holds up the top of the slab, so the upper slab never releases. Use an
-  open/periodic upslope boundary, or start the snowpack below the wall.
+- ~~Upper slab never releases~~: wrong diagnosis from a mid-run screenshot. `sim-native --profile`
+  shows the whole slab above the cut releasing; what stays behind is a thin trail of crown debris.
+- Debris piles up against the intact runout snowpack instead of overriding it: single-velocity
+  MPM makes snow–snow contact sticky. Candidate fixes: lower runout strength, or multi-field contact.
 - Stiffness is ~10–50× softer than real snow (time-step budget), which slows crack speed;
   measure crack speed and expose stiffness as a quality knob.
 - The weak zone is 0.3 m; recalibrate if made thinner at high resolution.
@@ -188,6 +190,8 @@ Known limitations / follow-ups:
 - [x] Visualise damage, stress, velocity; release detection and stats.
 
 ### Phase 3 — 3D
+- [x] Sparse grid (2D): p2g flags 8×8 node blocks, grid_update skips inactive ones.
+      dx 0.05: 22.2 → 9.5 ms/frame; dx 0.1: 1.8 → 1.4 ms (M5 Pro).
 - [ ] Port the solver to 3D (sparse/bounded grid; memory budget for integrated GPUs).
 - [ ] Synthetic slope generator (angle, roughness, shape).
 - [ ] Draw a cut on the 3D surface (raycast pointer to snow surface → damage along path).

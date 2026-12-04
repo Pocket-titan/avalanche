@@ -10,6 +10,8 @@ use crate::timer::GpuTimer;
 /// A node collects ~4 particle masses, so |v| may reach ~5000 m/s before i32 overflow.
 const FP_SCALE: f32 = 1.0e5;
 const WORKGROUP: u32 = 64;
+/// Sparse-grid block edge in nodes; must match `BLOCK` in mpm.wgsl.
+const BLOCK: u32 = 8;
 /// Maximum cut segments applied per frame.
 pub const MAX_SEGMENTS: usize = 64;
 /// Speed above which a slab particle counts as "moving" (m/s).
@@ -263,7 +265,8 @@ pub struct Solver {
     p2g: wgpu::ComputePipeline,
     grid_update: wgpu::ComputePipeline,
     g2p: wgpu::ComputePipeline,
-    grid_nodes: u32,
+    /// Number of BLOCK×BLOCK node blocks (one grid_update workgroup each).
+    grid_blocks: u32,
 
     cut_params: wgpu::Buffer,
     segments: wgpu::Buffer,
@@ -291,6 +294,7 @@ impl Solver {
         let num_particles = particles_init.len() as u32;
         let [grid_w, grid_h] = scene.grid;
         let grid_nodes = grid_w * grid_h;
+        let grid_blocks = grid_w.div_ceil(BLOCK) * grid_h.div_ceil(BLOCK);
         let dx = scene.config.dx;
 
         // wgpu rejects zero-sized bindings; keep at least one element.
@@ -321,15 +325,17 @@ impl Solver {
         let params_buffer = init("sim params", bytemuck::bytes_of(&params), U::UNIFORM | U::COPY_DST);
         let grid_fixed = empty("grid fixed-point", grid_nodes as u64 * 12, U::STORAGE);
         let grid_v = empty("grid velocity", grid_nodes as u64 * 8, U::STORAGE);
+        let block_flags = empty("block flags", grid_blocks as u64 * 4, U::STORAGE);
 
         let (mpm_layout, mut mpm) = compute_pipelines(
             device,
             "mpm.wgsl",
             include_str!("../shaders/mpm.wgsl"),
-            &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, true)],
+            &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, true), storage(5, false)],
             &["p2g", "grid_update", "g2p"],
         );
-        let mpm_group = bind(device, &mpm_layout, &[&params_buffer, &particles, &grid_fixed, &grid_v, &materials]);
+        let mpm_group =
+            bind(device, &mpm_layout, &[&params_buffer, &particles, &grid_fixed, &grid_v, &materials, &block_flags]);
         let g2p = mpm.pop().unwrap();
         let grid_update = mpm.pop().unwrap();
         let p2g = mpm.pop().unwrap();
@@ -374,7 +380,7 @@ impl Solver {
             p2g,
             grid_update,
             g2p,
-            grid_nodes,
+            grid_blocks,
             cut_params,
             segments,
             cut_group,
@@ -406,7 +412,7 @@ impl Solver {
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mpm"), timestamp_writes });
         pass.set_bind_group(0, &self.mpm_group, &[]);
         let pg = self.num_particles.div_ceil(WORKGROUP);
-        let gg = self.grid_nodes.div_ceil(WORKGROUP);
+        let gg = self.grid_blocks;
         for _ in 0..substeps {
             pass.set_pipeline(&self.p2g);
             pass.dispatch_workgroups(pg, 1, 1);

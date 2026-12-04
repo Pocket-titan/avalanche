@@ -32,6 +32,25 @@ struct SimParams {
 @group(0) @binding(2) var<storage, read_write> grid_fixed: array<atomic<i32>>;
 @group(0) @binding(3) var<storage, read_write> grid_v: array<vec2<f32>>;
 @group(0) @binding(4) var<storage, read> materials: array<Material>;
+// Sparse grid: one flag per BLOCK×BLOCK node block, set by p2g, cleared by grid_update.
+@group(0) @binding(5) var<storage, read_write> block_flags: array<atomic<u32>>;
+
+const BLOCK: u32 = 8u; // 8×8 = 64 nodes = one grid_update workgroup
+
+fn blocks_w() -> u32 {
+    return (P.grid_w + BLOCK - 1u) / BLOCK;
+}
+
+fn mark_block(node: vec2<i32>) {
+    if node.x >= 0 && node.y >= 0 && node.x < i32(P.grid_w) && node.y < i32(P.grid_h) {
+        let b = (u32(node.y) / BLOCK) * blocks_w() + u32(node.x) / BLOCK;
+        // Read first: most particles find their block already flagged, and avoiding
+        // the write avoids heavy contention on the same address.
+        if atomicLoad(&block_flags[b]) == 0u {
+            atomicStore(&block_flags[b], 1u);
+        }
+    }
+}
 
 const SIG_MIN: f32 = 0.05;
 const SIG_MAX: f32 = 20.0;
@@ -200,6 +219,12 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     let fx = xg - vec2<f32>(base);
     var w = weights(fx);
 
+    // The 3×3 stencil spans at most 2×2 blocks (blocks are ≥ 3 nodes wide).
+    mark_block(base);
+    mark_block(base + vec2<i32>(2, 0));
+    mark_block(base + vec2<i32>(0, 2));
+    mark_block(base + vec2<i32>(2, 2));
+
     let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * kirchhoff(p.F, m);
     let affine = stress + mass * p.C;
     let mv = mass * p.v;
@@ -221,12 +246,28 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
+var<workgroup> block_active: u32;
+
+// One workgroup per node block; inactive blocks (no particles nearby) exit immediately.
 @compute @workgroup_size(64)
-fn grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
-    let n = id.x;
-    if n >= P.grid_w * P.grid_h {
+fn grid_update(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let b = wid.x;
+    if lid == 0u {
+        block_active = atomicLoad(&block_flags[b]);
+    }
+    if workgroupUniformLoad(&block_active) == 0u {
         return;
     }
+    if lid == 0u {
+        atomicStore(&block_flags[b], 0u);
+    }
+    let bw = blocks_w();
+    let ix = (b % bw) * BLOCK + lid % BLOCK;
+    let iy = (b / bw) * BLOCK + lid / BLOCK;
+    if ix >= P.grid_w || iy >= P.grid_h {
+        return;
+    }
+    let n = iy * P.grid_w + ix;
     let mx = atomicExchange(&grid_fixed[n * 3u], 0);
     let my = atomicExchange(&grid_fixed[n * 3u + 1u], 0);
     let m = atomicExchange(&grid_fixed[n * 3u + 2u], 0);
@@ -237,8 +278,6 @@ fn grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
         v = vec2<f32>(f32(mx), f32(my)) / f32(m);
         v = (v + P.dt * P.gravity) * P.damping;
 
-        let ix = n % P.grid_w;
-        let iy = n / P.grid_w;
         let pos = vec2<f32>(f32(ix), f32(iy)) * P.dx;
 
         // Terrain: no penetration + Coulomb friction.

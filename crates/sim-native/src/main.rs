@@ -266,12 +266,82 @@ fn diag(weak_p0_kpa: f32) {
     }
 }
 
+/// Profile along the slope after a weak-layer cut: slab speed and weak-layer damage per bin.
+fn profile(weak_p0_kpa: f32, seconds: f32) {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = SceneConfig::default();
+    config.layers[material_id::WEAK as usize].material.p0 = weak_p0_kpa * 1e3;
+    let mut solver = Solver::new(&ctx.device, Scene::build(config));
+    let terrain = solver.scene.terrain;
+    let mut t = 0.0;
+    advance(&ctx, &mut solver, &mut t, config.settle_time);
+    let weak_mid = config.layers[0].thickness + 0.5 * config.layers[1].thickness;
+    let on_weak = |x: f32| {
+        let n = terrain.normal(x);
+        [x + n[0] * weak_mid, terrain.height(x) + n[1] * weak_mid]
+    };
+    let x0 = 0.35 * terrain.x_toe;
+    let cos = 1.0 / (1.0 + terrain.slope_tan * terrain.slope_tan).sqrt();
+    let seg = CutSegment::new(on_weak(x0), on_weak(x0 + 4.0 * cos), 0.2, CutSegment::WEAK_ONLY);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_cut(&ctx.queue, &mut enc, &[seg]);
+    ctx.queue.submit(Some(enc.finish()));
+    println!("cut at x = {x0:.1}..{:.1} m, weak p0 = {weak_p0_kpa} kPa", x0 + 4.0 * cos);
+    let initial = solver.read_particles(&ctx.device, &ctx.queue);
+    let initial_n: Vec<usize> = (0..13)
+        .map(|b| initial.iter().filter(|p| p.material == material_id::SLAB && (p.x[0] / 5.0) as usize == b).count())
+        .collect();
+    println!("initial slab particles per 5 m bin: {initial_n:?}");
+    for step in 1..=3 {
+        advance(&ctx, &mut solver, &mut t, seconds / 3.0);
+        let parts = solver.read_particles(&ctx.device, &ctx.queue);
+        println!("t = {:.1} s after cut", step as f32 * seconds / 3.0);
+        println!("{:>8} {:>10} {:>12} {:>12} {:>14}", "x bin", "slab n", "slab |v|", "slab damage", "weak damage");
+        for b in 0..13 {
+            let (lo, hi) = (b as f32 * 5.0, b as f32 * 5.0 + 5.0);
+            let mut acc = [(0.0f32, 0.0f32, 0u32); 3];
+            for p in parts.iter().filter(|p| p.material != material_id::DEAD) {
+                // Bin by initial-ish position: use current x.
+                if p.x[0] >= lo && p.x[0] < hi {
+                    let a = &mut acc[p.material as usize];
+                    a.0 += (p.v[0] * p.v[0] + p.v[1] * p.v[1]).sqrt();
+                    a.1 += p.damage;
+                    a.2 += 1;
+                }
+            }
+            let mean = |a: (f32, f32, u32), k: usize| {
+                if a.2 == 0 {
+                    f32::NAN
+                } else if k == 0 {
+                    a.0 / a.2 as f32
+                } else {
+                    a.1 / a.2 as f32
+                }
+            };
+            println!(
+                "{:>3}-{:<4} {:>10} {:>10.2} m/s {:>12.2} {:>14.2}",
+                lo,
+                hi,
+                acc[2].2,
+                mean(acc[2], 0),
+                mean(acc[2], 1),
+                mean(acc[1], 1)
+            );
+        }
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bench") {
         return bench();
+    }
+    if let Some(i) = args.iter().position(|a| a == "--profile") {
+        let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
+        return profile(num(1, 12.0), num(2, 6.0));
     }
     if let Some(i) = args.iter().position(|a| a == "--diag") {
         return diag(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(10.0));

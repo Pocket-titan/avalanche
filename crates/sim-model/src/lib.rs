@@ -9,6 +9,24 @@ pub const GRAVITY: f32 = 9.81;
 
 pub mod three;
 
+/// Fraction of the particle spacing by which initial positions are jittered. A perfect
+/// lattice shows up as moiré/contour bands where the smooth slope cuts through it.
+pub const JITTER: f32 = 0.8;
+
+/// Deterministic pseudo-random offset in [-0.5, 0.5) for lattice cell (i, j, k) and axis.
+pub fn jitter(i: u32, j: u32, k: u32, axis: u32) -> f32 {
+    let mut h = i.wrapping_mul(0x8da6_b343)
+        ^ j.wrapping_mul(0xd816_3841)
+        ^ k.wrapping_mul(0xcb1a_b31f)
+        ^ axis.wrapping_mul(0x165_667b1);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    (h as f32 / u32::MAX as f32) - 0.5
+}
+
 /// A 2D slope that smoothly flattens into a runout zone.
 ///
 /// The ground is the smooth maximum of an inclined line and a flat floor:
@@ -248,7 +266,7 @@ impl Default for SceneConfig {
             ],
             // Base snow is frozen to the ground: high enough to prevent glide up to ~60°.
             ground_friction: 2.0,
-            cfl: 0.3,
+            cfl: 0.45,
             max_flow_speed: 25.0,
             settle_time: 2.0,
             settle_damping: 6.0,
@@ -324,7 +342,10 @@ impl Scene {
         let ny = ((y_hi - y_lo) / spacing) as u32;
         for j in 0..ny {
             for i in 0..nx {
-                let x = [x_lo + i as f32 * spacing, y_lo + (j as f32 + 0.5) * spacing];
+                let x = [
+                    (x_lo + (i as f32 + JITTER * jitter(i, j, 0, 0)) * spacing).clamp(x_lo, x_hi),
+                    y_lo + (j as f32 + 0.5 + JITTER * jitter(i, j, 0, 1)) * spacing,
+                ];
                 let d = terrain.sdf(x);
                 if d <= 0.0 || d > total {
                     continue;

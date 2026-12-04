@@ -3,7 +3,7 @@
 //! Axes: x = down the fall line, y = up, z = across the slope.
 //! The terrain functions are mirrored exactly in `sim-core/shaders/common3d.wgsl`.
 
-use crate::{Controls, Layer, SceneConfig, SnowMaterial, material_id, presets};
+use crate::{Controls, JITTER, Layer, SceneConfig, SnowMaterial, jitter, material_id, presets};
 
 /// Heightfield: the 2D slope profile along x, plus a cross-slope bowl and gentle roughness.
 ///
@@ -101,7 +101,7 @@ impl Default for Scene3Config {
             ground_friction: 2.0,
             bowl: 0.01,
             roughness: 0.15,
-            cfl: 0.3,
+            cfl: 0.45,
             max_flow_speed: 25.0,
             settle_time: 2.0,
             settle_damping: 6.0,
@@ -171,15 +171,23 @@ impl Scene3 {
         let nz = ((z_hi - z_lo) / spacing) as u32;
         let mut particles = Vec::new();
         for k in 0..nz {
-            let z = z_lo + k as f32 * spacing;
             for i in 0..nx {
-                let x = x_lo + i as f32 * spacing;
                 // Only scan the vertical band that can contain snow at this column.
-                let ground = terrain.height(x, z);
+                let (xc, zc) = (x_lo + i as f32 * spacing, z_lo + k as f32 * spacing);
+                let ground = terrain.height(xc, zc);
                 let (y0, y1) = (ground - spacing, (ground + 2.0 * total).min(h - 3.0 * dx));
-                let mut y = (y0 / spacing).floor() * spacing + 0.5 * spacing;
-                while y < y1 {
-                    let p = [x, y, z];
+                let mut j = (y0 / spacing).floor().max(0.0) as u32;
+                loop {
+                    let yc = (j as f32 + 0.5) * spacing;
+                    if yc >= y1 {
+                        break;
+                    }
+                    j += 1;
+                    let p = [
+                        (xc + JITTER * jitter(i, j, k, 0) * spacing).clamp(x_lo, x_hi),
+                        yc + JITTER * jitter(i, j, k, 1) * spacing,
+                        (zc + JITTER * jitter(i, j, k, 2) * spacing).clamp(z_lo, z_hi),
+                    ];
                     let dist = terrain.sdf(p);
                     if dist > 0.0 && dist <= total {
                         let mut top = 0.0;
@@ -192,7 +200,6 @@ impl Scene3 {
                             }
                         }
                     }
-                    y += spacing;
                 }
             }
         }

@@ -13,7 +13,7 @@ const WORKGROUP: u32 = 64;
 /// Sparse-grid block edge in nodes; must match `BLOCK` in mpm3d.wgsl.
 const BLOCK: u32 = 4;
 
-/// Must match `Particle3` in common3d.wgsl (144 bytes). Matrices are column-major with
+/// Must match `Particle3` in common3d.wgsl (160 bytes). Matrices are column-major with
 /// each column padded to 4 floats (WGSL `mat3x3<f32>` layout).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -26,7 +26,11 @@ pub struct GpuParticle3 {
     pub f: [f32; 12],
     pub alpha: f32,
     pub damage: f32,
-    pub _pad: [f32; 2],
+    /// Kirchhoff stress τ02, τ12 (written by g2p, read by p2g).
+    pub tau_off: [f32; 2],
+    /// τ00, τ11, τ22.
+    pub tau_diag: [f32; 3],
+    pub tau01: f32,
 }
 
 impl GpuParticle3 {
@@ -162,7 +166,7 @@ struct StatsParams {
     weak_material: u32,
 }
 
-const _: () = assert!(size_of::<GpuParticle3>() == 144);
+const _: () = assert!(size_of::<GpuParticle3>() == 160);
 const _: () = assert!(size_of::<GpuMaterial3>() == 48);
 const _: () = assert!(size_of::<GpuTerrain3>() == 48);
 const _: () = assert!(size_of::<SimParams3>() == 96);
@@ -184,7 +188,9 @@ pub fn initial_particles3(scene: &Scene3) -> Vec<GpuParticle3> {
             f: IDENTITY3,
             alpha: p.alpha,
             damage: 0.0,
-            _pad: [0.0; 2],
+            tau_off: [0.0; 2],
+            tau_diag: [0.0; 3],
+            tau01: 0.0,
         })
         .collect()
 }
@@ -411,6 +417,38 @@ impl Solver3 {
     pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.copy_buffer_to_buffer(&self.snapshot, 0, &self.particles, 0, self.particles.size());
         self.stats_readback.clear();
+    }
+
+    /// Time each kernel separately over `n` dispatches (ms per dispatch: p2g, grid_update, g2p).
+    /// Native only. Clobbers the simulation state: rebuild the solver afterwards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn profile_kernels(&self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> [f64; 3] {
+        let pg = self.num_particles.div_ceil(WORKGROUP);
+        let blocks = [self.blocks[0] * self.blocks[1], self.blocks[2], 1];
+        let mut out = [0.0; 3];
+        for (k, (pipeline, groups)) in
+            [(&self.p2g, [pg, 1, 1]), (&self.grid_update, blocks), (&self.g2p, [pg, 1, 1])].into_iter().enumerate()
+        {
+            let run = |count: u32| {
+                let mut enc = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_bind_group(0, &self.mpm_group, &[]);
+                    pass.set_pipeline(pipeline);
+                    for _ in 0..count {
+                        // grid_update needs flagged blocks to do real work: keep p2g's flags.
+                        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                    }
+                }
+                queue.submit(Some(enc.finish()));
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            };
+            run(2);
+            let t0 = std::time::Instant::now();
+            run(n);
+            out[k] = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+        }
+        out
     }
 
     #[cfg(not(target_arch = "wasm32"))]

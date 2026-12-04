@@ -52,15 +52,25 @@ fn t3_normal(t: Terrain3, x: f32, z: f32) -> vec3<f32> {
     return normalize(vec3<f32>(-g.x, 1.0, -g.y));
 }
 
-// 144 bytes; matches `GpuParticle3` in solver3.rs.
+// 160 bytes; matches `GpuParticle3` in solver3.rs.
 struct Particle3 {
     x: vec3<f32>,
     vol0: f32,
     v: vec3<f32>,
     material: u32,
-    C: mat3x3<f32>,   // APIC affine velocity
-    F: mat3x3<f32>,   // elastic deformation gradient
+    C: mat3x3<f32>,       // APIC affine velocity
+    F: mat3x3<f32>,       // elastic deformation gradient
     alpha: f32,
     damage: f32,
-    _pad: vec2<f32>,
+    tau_off: vec2<f32>,   // Kirchhoff stress τ02, τ12 (computed in g2p, used by p2g)
+    tau_diag: vec3<f32>,  // τ00, τ11, τ22
+    tau01: f32,
 };
+
+fn particle_tau(p: Particle3) -> mat3x3<f32> {
+    return mat3x3<f32>(
+        vec3<f32>(p.tau_diag.x, p.tau01, p.tau_off.x),
+        vec3<f32>(p.tau01, p.tau_diag.y, p.tau_off.y),
+        vec3<f32>(p.tau_off.x, p.tau_off.y, p.tau_diag.z),
+    );
+}

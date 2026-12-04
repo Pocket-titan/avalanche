@@ -228,11 +228,24 @@ Performance (`sim-native --bench3`, M5 Pro, solver only per 60 Hz frame):
 | 0.25 (default) | 362k | 120×96×48 | 27.8 |
 | 0.20 | 733k | 150×120×60 | 65.3 |
 
-Follow-ups:
-- **Performance:** P2G (27 nodes × 4 atomics per particle) dominates. Try particle sorting +
-  workgroup-shared accumulation; consider making Low the default on integrated GPUs.
-- Particles sit on a regular lattice, so the surface shows terracing; Phase 4's screen-space
-  surface will hide it.
+Performance pass (after Phase 3):
+- **Lag spiral fixed:** substeps per frame are capped from the measured GPU cost
+  (`gpu_budget_ms`, 12 ms), so heavy scenes run in slow motion instead of stalling.
+- Per-kernel profiling (`--bench3` prints p2g / grid_update / g2p) showed **g2p** dominating:
+  the Jacobi SVD indexed function-local arrays dynamically (spilled to memory). Unrolled to
+  scalar closed-form rotations, 4 sweeps instead of 6 (CPU reference mirrors it): 3D default
+  39.9 → 13.7 ms/frame.
+- g2p now stores the Kirchhoff stress for p2g, so each substep does one SVD instead of two
+  (neutral on M5 Pro, should help ALU-limited GPUs).
+- CFL 0.3 → 0.45 in 2D and 3D: ~35% fewer substeps; `--pst` and `--pst3` calibrations unchanged.
+- In the browser: 3D default now ~120 fps, ~7 ms GPU (was 38–55 fps).
+- Remaining: p2g atomics and g2p memory traffic. Next lever if needed: particle sorting with
+  workgroup-shared accumulation.
+
+Visual fixes:
+- Initial particle positions are jittered (±40% of spacing, deterministic hash). The perfect
+  lattice produced moiré/contour bands where the smooth slope cut through it.
+- Soil strata stripes fade out as they approach pixel size (`fwidth`), so they can't alias.
 - Picking uses the undeformed snow surface, so cutting debris after a release is approximate.
 
 ### Phase 4 — Visuals

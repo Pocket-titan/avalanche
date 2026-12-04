@@ -125,7 +125,10 @@ fn wall_vs(@builtin(vertex_index) vi: u32) -> WallOut {
 
 @fragment
 fn wall_fs(in: WallOut) -> @location(0) vec4<f32> {
-    let strata = 0.5 + 0.5 * sin(in.world.y * 3.1 + 0.4 * sin(in.world.x * 0.7 + in.world.z * 0.9));
+    // Soil strata, faded out as the stripes approach pixel size (prevents moiré).
+    let phase = in.world.y * 2.2 + 0.4 * sin(in.world.x * 0.7 + in.world.z * 0.9);
+    let aa = clamp(1.0 - fwidth(phase) / 1.5, 0.0, 1.0);
+    let strata = 0.5 + 0.5 * aa * sin(phase);
     let base = mix(vec3<f32>(0.27, 0.22, 0.18), vec3<f32>(0.38, 0.32, 0.26), strata);
     return vec4<f32>(shade(base, in.normal), 1.0);
 }

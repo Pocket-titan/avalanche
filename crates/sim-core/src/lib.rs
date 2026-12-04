@@ -222,8 +222,13 @@ pub struct Simulator {
     paused: bool,
     pending_reset: bool,
     color_mode: ColorMode,
-    /// Upper bound on substeps per frame; beyond it the simulation slows down.
+    /// Hard upper bound on substeps per frame.
     pub max_substeps: u32,
+    /// GPU time budget per frame (ms). Substeps are capped to fit it, so a heavy scene runs
+    /// in slow motion instead of falling into a spiral of ever-longer frames.
+    pub gpu_budget_ms: f32,
+    /// Smoothed GPU cost of one substep (ms), from timestamps or frame times.
+    ms_per_substep: f32,
     /// Simulated seconds per real second.
     pub time_scale: f32,
     accumulator: f32,
@@ -260,6 +265,8 @@ impl Simulator {
             pending_reset: false,
             color_mode: ColorMode::default(),
             max_substeps: 160,
+            gpu_budget_ms: 12.0,
+            ms_per_substep: 0.0,
             time_scale: 1.0,
             accumulator: 0.0,
             sim_time: 0.0,
@@ -314,6 +321,7 @@ impl Simulator {
         self.accumulator = 0.0;
         self.settled = false;
         self.pointer = None;
+        self.ms_per_substep = 0.0;
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -497,6 +505,26 @@ impl Simulator {
         }
     }
 
+    /// Update the per-substep cost estimate from the last frame.
+    fn update_cost(&mut self, dt: f32) {
+        if self.last_substeps == 0 {
+            return;
+        }
+        // Prefer GPU timestamps (all passes, so slightly conservative); otherwise use the
+        // real frame time, which bounds the GPU time from above when GPU-bound.
+        let gpu = self.timer.as_ref().and_then(|t| t.last_ms());
+        let sample = gpu.unwrap_or(dt * 1e3) / self.last_substeps as f32;
+        self.ms_per_substep =
+            if self.ms_per_substep == 0.0 { sample } else { 0.9 * self.ms_per_substep + 0.1 * sample };
+    }
+
+    fn substep_cap(&self) -> u32 {
+        if self.ms_per_substep <= 0.0 {
+            return 4; // be cautious until the first measurement arrives
+        }
+        ((self.gpu_budget_ms / self.ms_per_substep) as u32).clamp(1, self.max_substeps)
+    }
+
     /// Number of substeps to run for `dt` real seconds (fixed solver dt, accumulated).
     /// Never crosses the end of the settling phase within one frame, so each frame
     /// runs with a single set of controls.
@@ -508,8 +536,9 @@ impl Simulator {
         self.accumulator += dt.clamp(0.0, 1.0 / 30.0) * self.time_scale;
         let step = self.world.solver().dt();
         let wanted = (self.accumulator / step).floor() as u32;
-        let mut n = wanted.min(self.max_substeps);
-        self.throttled = wanted > self.max_substeps;
+        let cap = self.substep_cap();
+        let mut n = wanted.min(cap);
+        self.throttled = wanted > cap;
         if !self.settled {
             let to_settle = ((self.world.solver().settle_time() - self.sim_time) / step).ceil().max(1.0);
             n = n.min(to_settle as u32);
@@ -559,6 +588,7 @@ impl Simulator {
             _ => {}
         }
 
+        self.update_cost(dt);
         let substeps = self.plan_substeps(dt);
         let solver = self.world.solver_mut();
         let controls = solver.controls_at(self.sim_time);

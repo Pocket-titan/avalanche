@@ -483,6 +483,12 @@ fn bench3() {
         run(n);
         let ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
         let needed = (1.0 / 60.0 / dt as f64).ceil();
+        let fresh = Solver3::new(&ctx.device, Scene3::build(Scene3Config { dx, ..Default::default() }));
+        let k = fresh.profile_kernels(&ctx.device, &ctx.queue, 50);
+        println!(
+            "         kernels: p2g {:.3} ms, grid_update {:.3} ms (all blocks idle-checked), g2p {:.3} ms",
+            k[0], k[1], k[2]
+        );
         println!(
             "{dx:>6.2} {:>10} {:>14} {:>10.3} {ms:>12.4} {:>9.0} ({:.1} ms)",
             solver.num_particles,

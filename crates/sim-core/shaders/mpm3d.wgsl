@@ -27,7 +27,7 @@ struct SimParams3 {
 const BLOCK: u32 = 4u; // 4×4×4 = 64 nodes = one grid_update workgroup
 const SIG_MIN: f32 = 0.05;
 const SIG_MAX: f32 = 20.0;
-const JACOBI_SWEEPS: u32 = 6u;
+const JACOBI_SWEEPS: u32 = 4u; // must match sim-ref three::JACOBI_SWEEPS
 
 fn to_fixed(v: f32) -> i32 {
     return i32(round(v * P.fp_scale));
@@ -64,62 +64,98 @@ struct Svd3 {
     V: mat3x3<f32>,
 };
 
+// One Jacobi rotation zeroing a[p][q] of a symmetric 3x3 matrix, with r the third index.
+// Closed form (Numerical Recipes convention), all scalars: no dynamically indexed arrays,
+// which GPUs tend to spill to memory.
+struct Rot {
+    c: f32,
+    s: f32,
+    t: f32,
+};
+
+fn jacobi_rot(app: f32, aqq: f32, apq: f32) -> Rot {
+    var r: Rot;
+    if abs(apq) < 1e-30 {
+        r.c = 1.0;
+        r.s = 0.0;
+        r.t = 0.0;
+        return r;
+    }
+    let theta = (aqq - app) / (2.0 * apq);
+    var t = sign(theta) / (abs(theta) + sqrt(theta * theta + 1.0));
+    if theta == 0.0 {
+        t = 1.0;
+    }
+    r.c = 1.0 / sqrt(t * t + 1.0);
+    r.s = t * r.c;
+    r.t = t;
+    return r;
+}
+
 fn svd3(F: mat3x3<f32>) -> Svd3 {
     let A = transpose(F) * F;
-    // Row-major working copies (a[i][j] = A[j][i], symmetric anyway).
-    var a: array<array<f32, 3>, 3>;
-    var v: array<array<f32, 3>, 3>;
-    for (var i = 0u; i < 3u; i++) {
-        for (var j = 0u; j < 3u; j++) {
-            a[i][j] = A[j][i];
-            v[i][j] = select(0.0, 1.0, i == j);
-        }
-    }
-    var ps = array<u32, 3>(0u, 0u, 1u);
-    var qs = array<u32, 3>(1u, 2u, 2u);
+    // Symmetric matrix as scalars, eigenvectors as columns.
+    var a00 = A[0][0];
+    var a11 = A[1][1];
+    var a22 = A[2][2];
+    var a01 = A[1][0];
+    var a02 = A[2][0];
+    var a12 = A[2][1];
+    var v0 = vec3<f32>(1.0, 0.0, 0.0);
+    var v1 = vec3<f32>(0.0, 1.0, 0.0);
+    var v2 = vec3<f32>(0.0, 0.0, 1.0);
     for (var sweep = 0u; sweep < JACOBI_SWEEPS; sweep++) {
-        for (var k = 0u; k < 3u; k++) {
-            let p = ps[k];
-            let q = qs[k];
-            let apq = a[p][q];
-            if abs(apq) < 1e-30 {
-                continue;
-            }
-            let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
-            var t = sign(theta) / (abs(theta) + sqrt(theta * theta + 1.0));
-            if theta == 0.0 {
-                t = 1.0;
-            }
-            let c = 1.0 / sqrt(t * t + 1.0);
-            let s = t * c;
-            // A ← A J
-            for (var r = 0u; r < 3u; r++) {
-                let arp = a[r][p];
-                let arq = a[r][q];
-                a[r][p] = c * arp - s * arq;
-                a[r][q] = s * arp + c * arq;
-            }
-            // A ← Jᵀ A
-            for (var r = 0u; r < 3u; r++) {
-                let apr = a[p][r];
-                let aqr = a[q][r];
-                a[p][r] = c * apr - s * aqr;
-                a[q][r] = s * apr + c * aqr;
-            }
-            // V ← V J
-            for (var r = 0u; r < 3u; r++) {
-                let vrp = v[r][p];
-                let vrq = v[r][q];
-                v[r][p] = c * vrp - s * vrq;
-                v[r][q] = s * vrp + c * vrq;
-            }
+        // (p, q, r) = (0, 1, 2)
+        {
+            let R = jacobi_rot(a00, a11, a01);
+            a00 -= R.t * a01;
+            a11 += R.t * a01;
+            a01 = 0.0;
+            let arp = a02;
+            let arq = a12;
+            a02 = R.c * arp - R.s * arq;
+            a12 = R.s * arp + R.c * arq;
+            let vp = v0;
+            let vq = v1;
+            v0 = R.c * vp - R.s * vq;
+            v1 = R.s * vp + R.c * vq;
+        }
+        // (p, q, r) = (0, 2, 1)
+        {
+            let R = jacobi_rot(a00, a22, a02);
+            a00 -= R.t * a02;
+            a22 += R.t * a02;
+            a02 = 0.0;
+            let arp = a01;
+            let arq = a12;
+            a01 = R.c * arp - R.s * arq;
+            a12 = R.s * arp + R.c * arq;
+            let vp = v0;
+            let vq = v2;
+            v0 = R.c * vp - R.s * vq;
+            v2 = R.s * vp + R.c * vq;
+        }
+        // (p, q, r) = (1, 2, 0)
+        {
+            let R = jacobi_rot(a11, a22, a12);
+            a11 -= R.t * a12;
+            a22 += R.t * a12;
+            a12 = 0.0;
+            let arp = a01;
+            let arq = a02;
+            a01 = R.c * arp - R.s * arq;
+            a02 = R.s * arp + R.c * arq;
+            let vp = v1;
+            let vq = v2;
+            v1 = R.c * vp - R.s * vq;
+            v2 = R.s * vp + R.c * vq;
         }
     }
-    // Eigenpairs, sorted descending.
-    var lam = vec3<f32>(a[0][0], a[1][1], a[2][2]);
-    var c0 = vec3<f32>(v[0][0], v[1][0], v[2][0]);
-    var c1 = vec3<f32>(v[0][1], v[1][1], v[2][1]);
-    var c2 = vec3<f32>(v[0][2], v[1][2], v[2][2]);
+    var lam = vec3<f32>(a00, a11, a22);
+    var c0 = v0;
+    var c1 = v1;
+    var c2 = v2;
+    // Sort eigenpairs descending.
     if lam.y > lam.x {
         lam = lam.yxz;
         let tmp = c0; c0 = c1; c1 = tmp;
@@ -167,13 +203,6 @@ fn scale_cols(U: mat3x3<f32>, d: vec3<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(U[0] * d.x, U[1] * d.y, U[2] * d.z);
 }
 
-fn kirchhoff3(F: mat3x3<f32>, m: Material) -> mat3x3<f32> {
-    let s = svd3(F);
-    let eps = hencky3(s.sig);
-    let tr = eps.x + eps.y + eps.z;
-    return scale_cols(s.U, 2.0 * m.mu * eps + vec3<f32>(m.lambda * tr)) * transpose(s.U);
-}
-
 fn consolidation(alpha: f32, m: Material) -> f32 {
     return m.kappa * sinh(m.xi * max(-alpha, 0.0));
 }
@@ -213,52 +242,74 @@ fn project(p: f32, q: f32, p0: f32, m: Material) -> vec2<f32> {
     return vec2<f32>(pc + sign(y0) * x.x * s1, x.y * s2);
 }
 
-fn return_map3(p: ptr<function, Particle3>, m: Material) {
+// Plastic return mapping (if `plastic`) and Kirchhoff stress for the next p2g, sharing one SVD.
+// Updates F (elastic), alpha, damage and the stored stress in place.
+fn update_constitutive(p: ptr<function, Particle3>, m: Material, plastic: bool) {
     let s = svd3((*p).F);
     let eps = hencky3(s.sig);
     let tr = eps.x + eps.y + eps.z;
-    let pressure = -m.kappa * tr;
-    let dev = eps - vec3<f32>(tr / 3.0);
-    let dev_norm = length(dev);
-    let q = sqrt(1.5) * 2.0 * m.mu * dev_norm;
-
-    var eps_new: vec3<f32>;
-    if (*p).damage >= 1.0 {
-        if pressure <= 0.0 {
-            eps_new = vec3<f32>(0.0);
-        } else if q > m.m_res * pressure {
-            eps_new = dev * (m.m_res * pressure / q) + vec3<f32>(tr / 3.0);
+    var eps_new = eps;
+    var changed = false;
+    if plastic {
+        let pressure = -m.kappa * tr;
+        let dev = eps - vec3<f32>(tr / 3.0);
+        let dev_norm = length(dev);
+        let q = sqrt(1.5) * 2.0 * m.mu * dev_norm;
+        if (*p).damage >= 1.0 {
+            if pressure <= 0.0 {
+                eps_new = vec3<f32>(0.0);
+                changed = true;
+            } else if q > m.m_res * pressure {
+                eps_new = dev * (m.m_res * pressure / q) + vec3<f32>(tr / 3.0);
+                changed = true;
+            }
         } else {
-            return;
+            let p0 = consolidation((*p).alpha, m) * (1.0 - (*p).damage);
+            if yield_fn(pressure, q, p0, m) > 0.0 {
+                let pq = project(pressure, q, p0, m);
+                let tr_new = -pq.x / m.kappa;
+                var k = 0.0;
+                if dev_norm > 1e-12 {
+                    k = pq.y / q;
+                }
+                eps_new = dev * k + vec3<f32>(tr_new / 3.0);
+                (*p).damage = min((*p).damage + length(eps - eps_new) / m.soften, 1.0);
+                changed = true;
+            }
         }
-    } else {
-        let p0 = consolidation((*p).alpha, m) * (1.0 - (*p).damage);
-        if yield_fn(pressure, q, p0, m) <= 0.0 {
-            return;
-        }
-        let pq = project(pressure, q, p0, m);
-        let tr_new = -pq.x / m.kappa;
-        var k = 0.0;
-        if dev_norm > 1e-12 {
-            k = pq.y / q;
-        }
-        eps_new = dev * k + vec3<f32>(tr_new / 3.0);
-        (*p).damage = min((*p).damage + length(eps - eps_new) / m.soften, 1.0);
     }
-    (*p).alpha += tr - (eps_new.x + eps_new.y + eps_new.z);
-
-    var sig_new = exp(eps_new);
-    if s.sig.z < 0.0 {
-        sig_new.z = -sig_new.z;
+    if changed {
+        (*p).alpha += tr - (eps_new.x + eps_new.y + eps_new.z);
+        var sig_new = exp(eps_new);
+        if s.sig.z < 0.0 {
+            sig_new.z = -sig_new.z;
+        }
+        (*p).F = scale_cols(s.U, sig_new) * transpose(s.V);
     }
-    (*p).F = scale_cols(s.U, sig_new) * transpose(s.V);
+    // τ = U diag(2μ ε + λ tr ε) Uᵀ for the (possibly corrected) elastic state.
+    let trn = eps_new.x + eps_new.y + eps_new.z;
+    let tau = scale_cols(s.U, 2.0 * m.mu * eps_new + vec3<f32>(m.lambda * trn)) * transpose(s.U);
+    (*p).tau_diag = vec3<f32>(tau[0][0], tau[1][1], tau[2][2]);
+    (*p).tau01 = tau[1][0];
+    (*p).tau_off = vec2<f32>(tau[2][0], tau[2][1]);
 }
 
-fn weights(fx: vec3<f32>) -> array<vec3<f32>, 3> {
+// Quadratic B-spline weights, transposed: row k holds the 3 stencil weights along axis k,
+// so loops index a vec3 component instead of a function-local array.
+struct Weights {
+    x: vec3<f32>,
+    y: vec3<f32>,
+    z: vec3<f32>,
+};
+
+fn weights(fx: vec3<f32>) -> Weights {
     let a = 1.5 - fx;
     let b = fx - 1.0;
     let c = fx - 0.5;
-    return array<vec3<f32>, 3>(0.5 * a * a, 0.75 - b * b, 0.5 * c * c);
+    let w0 = 0.5 * a * a;
+    let w1 = 0.75 - b * b;
+    let w2 = 0.5 * c * c;
+    return Weights(vec3<f32>(w0.x, w1.x, w2.x), vec3<f32>(w0.y, w1.y, w2.y), vec3<f32>(w0.z, w1.z, w2.z));
 }
 
 @compute @workgroup_size(64)
@@ -276,14 +327,15 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     let xg = p.x * P.inv_dx;
     let base = vec3<i32>(floor(xg - 0.5));
     let fx = xg - vec3<f32>(base);
-    var w = weights(fx);
+    let w = weights(fx);
 
     // The 3×3×3 stencil spans at most 2×2×2 blocks.
     for (var c = 0; c < 8; c++) {
         mark_block(base + 2 * vec3<i32>(c & 1, (c >> 1) & 1, (c >> 2) & 1));
     }
 
-    let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * kirchhoff3(p.F, m);
+    // Stress was computed at the end of the previous g2p (shares that SVD).
+    let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * particle_tau(p);
     let affine = stress + mass * p.C;
     let mv = mass * p.v;
 
@@ -294,7 +346,7 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
                 if !in_grid(node) {
                     continue;
                 }
-                let weight = w[gx].x * w[gy].y * w[gz].z;
+                let weight = w.x[gx] * w.y[gy] * w.z[gz];
                 let dpos = (vec3<f32>(f32(gx), f32(gy), f32(gz)) - fx) * P.dx;
                 let mom = weight * (mv + affine * dpos);
                 let idx = node_index(vec3<u32>(node)) * 4u;
@@ -372,7 +424,7 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
     let xg = p.x * P.inv_dx;
     let base = vec3<i32>(floor(xg - 0.5));
     let fx = xg - vec3<f32>(base);
-    var w = weights(fx);
+    let w = weights(fx);
 
     var new_v = vec3<f32>(0.0);
     var new_c = mat3x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
@@ -383,7 +435,7 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
                 if !in_grid(node) {
                     continue;
                 }
-                let weight = w[gx].x * w[gy].y * w[gz].z;
+                let weight = w.x[gx] * w.y[gy] * w.z[gz];
                 let dpos = (vec3<f32>(f32(gx), f32(gy), f32(gz)) - fx) * P.dx;
                 let gv = grid_v[node_index(vec3<u32>(node))].xyz;
                 new_v += weight * gv;
@@ -401,8 +453,6 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
     p.x = clamp(p.x, lo, hi);
     let identity = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
     p.F = (identity + P.dt * new_c) * p.F;
-    if P.plastic != 0u {
-        return_map3(&p, materials[p.material]);
-    }
+    update_constitutive(&p, materials[p.material], P.plastic != 0u);
     particles[i] = p;
 }

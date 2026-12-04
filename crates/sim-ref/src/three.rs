@@ -56,34 +56,53 @@ fn from_cols(c: [V3; 3]) -> M3 {
     [[c[0][0], c[1][0], c[2][0]], [c[0][1], c[1][1], c[2][1]], [c[0][2], c[1][2], c[2][2]]]
 }
 
-pub const JACOBI_SWEEPS: usize = 6;
+pub const JACOBI_SWEEPS: usize = 4;
+
+/// One closed-form Jacobi rotation (c, s, t) zeroing a_pq (Numerical Recipes convention).
+fn jacobi_rot(app: f64, aqq: f64, apq: f64) -> (f64, f64, f64) {
+    if apq.abs() < 1e-30 {
+        return (1.0, 0.0, 0.0);
+    }
+    let theta = (aqq - app) / (2.0 * apq);
+    let t = if theta == 0.0 { 1.0 } else { theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt()) };
+    let c = 1.0 / (t * t + 1.0).sqrt();
+    (c, t * c, t)
+}
 
 /// Eigen-decomposition of a symmetric 3x3 matrix by cyclic Jacobi (fixed sweeps).
-/// Returns (eigenvalues, eigenvectors as columns).
-pub fn sym_eigen3(mut a: M3) -> (V3, M3) {
-    let mut v = I3;
+/// Returns (eigenvalues, eigenvectors as columns). Mirrors `svd3` in mpm3d.wgsl.
+pub fn sym_eigen3(a: M3) -> (V3, M3) {
+    let (mut a00, mut a11, mut a22) = (a[0][0], a[1][1], a[2][2]);
+    let (mut a01, mut a02, mut a12) = (a[0][1], a[0][2], a[1][2]);
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // columns
+    let rot = |v: &mut [V3; 3], p: usize, q: usize, c: f64, s: f64| {
+        let (vp, vq) = (v[p], v[q]);
+        v[p] = [0, 1, 2].map(|k| c * vp[k] - s * vq[k]);
+        v[q] = [0, 1, 2].map(|k| s * vp[k] + c * vq[k]);
+    };
     for _ in 0..JACOBI_SWEEPS {
-        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
-            let apq = a[p][q];
-            if apq.abs() < 1e-30 {
-                continue;
-            }
-            let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
-            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-            let t = if theta == 0.0 { 1.0 } else { t };
-            let c = 1.0 / (t * t + 1.0).sqrt();
-            let s = t * c;
-            // A ← Jᵀ A J, V ← V J with the Givens rotation J in the (p, q) plane.
-            let mut j = I3;
-            j[p][p] = c;
-            j[q][q] = c;
-            j[p][q] = s;
-            j[q][p] = -s;
-            a = mul3(transpose3(j), mul3(a, j));
-            v = mul3(v, j);
-        }
+        let (c, s, t) = jacobi_rot(a00, a11, a01);
+        a00 -= t * a01;
+        a11 += t * a01;
+        a01 = 0.0;
+        (a02, a12) = (c * a02 - s * a12, s * a02 + c * a12);
+        rot(&mut v, 0, 1, c, s);
+
+        let (c, s, t) = jacobi_rot(a00, a22, a02);
+        a00 -= t * a02;
+        a22 += t * a02;
+        a02 = 0.0;
+        (a01, a12) = (c * a01 - s * a12, s * a01 + c * a12);
+        rot(&mut v, 0, 2, c, s);
+
+        let (c, s, t) = jacobi_rot(a11, a22, a12);
+        a11 -= t * a12;
+        a22 += t * a12;
+        a12 = 0.0;
+        (a01, a02) = (c * a01 - s * a02, s * a01 + c * a02);
+        rot(&mut v, 1, 2, c, s);
     }
-    ([a[0][0], a[1][1], a[2][2]], v)
+    ([a00, a11, a22], from_cols(v))
 }
 
 /// SVD F = U diag(sig) Vᵀ with U, V rotations; sig[2] < 0 encodes det(F) < 0.

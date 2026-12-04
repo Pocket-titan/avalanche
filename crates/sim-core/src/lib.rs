@@ -1,21 +1,39 @@
-//! Core of the avalanche simulator: GPU setup, the MPM solver, and rendering.
+//! Core of the avalanche simulator: GPU setup, the MPM solvers (2D and 3D), and rendering.
 //!
 //! This crate is platform-agnostic. `sim-native` and `sim-wasm` create a
 //! `wgpu::Surface` for their window/canvas and hand it to [`Simulator::new`].
-//! Headless users (tests, benchmarks) use [`GpuContext`] + [`Solver`] directly.
+//! Headless users (tests, benchmarks) use [`GpuContext`] + [`Solver`]/[`Solver3`] directly.
 
 mod gpu;
 mod readback;
 mod render;
+mod render3;
 mod shader;
 mod solver;
+mod solver3;
 mod timer;
 
 pub use gpu::{GpuContext, InitError, Presenter};
 pub use render::{Camera, ColorMode};
-pub use sim_model::{Scene, SceneConfig};
+pub use render3::Camera3;
+pub use sim_model::three::{Scene3, Scene3Config};
+pub use sim_model::{Controls, Scene, SceneConfig};
 pub use solver::{CutSegment, GpuParticle, GpuStats, MOVING_SPEED, Solver, initial_particles};
+pub use solver3::{CutSegment3, GpuParticle3, Solver3, initial_particles3};
 pub use timer::GpuTimer;
+
+use render::Renderer;
+use render3::Renderer3;
+
+/// Which simulation the [`Simulator`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dim {
+    /// Slope cross-section (validated physics, fast).
+    Two,
+    /// Full 3D slope in an isometric diorama view.
+    #[default]
+    Three,
+}
 
 /// High-level state of the snowpack, derived from the GPU statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,27 +52,37 @@ pub enum Status {
 /// Brush for cutting with the pointer.
 #[derive(Debug, Clone, Copy)]
 pub struct Brush {
-    /// Radius when tapping/dragging (m).
+    /// Radius when tapping/dragging (m). In 3D this is the lateral half-width of the cut.
     pub radius: f32,
-    /// Extra radius per second while the pointer is held (m/s): "deeper" cuts.
+    /// 2D: extra radius per second while held (m/s).
     pub growth: f32,
     pub max_radius: f32,
+    /// 3D: initial cut depth below the snow surface (m).
+    pub depth: f32,
+    /// 3D: extra depth per second while held (m/s): hold to cut deeper.
+    pub depth_growth: f32,
     /// Which materials the saw removes (see `CutSegment::ALL` / `WEAK_ONLY`).
     pub material_mask: u32,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { radius: 0.12, growth: 0.4, max_radius: 0.8, material_mask: CutSegment::ALL }
+        Self {
+            radius: 0.12,
+            growth: 0.4,
+            max_radius: 0.8,
+            depth: 0.3,
+            depth_growth: 1.0,
+            material_mask: CutSegment::ALL,
+        }
     }
 }
 
 struct PointerState {
-    last: [f32; 2],
+    /// Last point on the snow (world); None if the pointer missed the snowpack (3D).
+    last: Option<[f32; 3]>,
     held: f32,
 }
-
-use render::Renderer;
 
 /// Per-frame statistics exposed to the UI.
 #[derive(Debug, Clone, Copy, Default)]
@@ -63,30 +91,137 @@ pub struct FrameStats {
     pub gpu_ms: Option<f32>,
     pub frame: u64,
     pub particles: u32,
-    pub grid: [u32; 2],
+    /// Grid size in nodes (z = 1 in 2D).
+    pub grid: [u32; 3],
     /// Substeps run in the last frame.
     pub substeps: u32,
     pub dt: f32,
     /// Simulated time since the last reset (s).
     pub sim_time: f32,
+    pub settle_time: f32,
     /// True if the last frame hit the substep cap (simulation running slower than real time).
     pub throttled: bool,
     pub status: Status,
     /// Latest GPU statistics (a few frames old).
     pub gpu: GpuStats,
-    /// Current brush radius (grows while the pointer is held).
+    /// Current brush radius (m).
     pub brush_radius: f32,
+    /// Current cut depth (3D, m).
+    pub brush_depth: f32,
+    pub dim: Dim,
+}
+
+/// What the frame loop needs from a solver, independent of dimension.
+trait SolverOps {
+    fn dt(&self) -> f32;
+    fn settle_time(&self) -> f32;
+    fn controls_at(&self, t: f32) -> Controls;
+    fn set_controls(&mut self, queue: &wgpu::Queue, c: Controls);
+    fn record(&self, encoder: &mut wgpu::CommandEncoder, substeps: u32, timer: Option<&mut GpuTimer>);
+    fn record_stats(&mut self, encoder: &mut wgpu::CommandEncoder);
+    fn begin_frame(&mut self);
+    fn after_submit(&mut self);
+    fn stats(&self) -> Option<GpuStats>;
+    fn save_snapshot(&self, encoder: &mut wgpu::CommandEncoder);
+    fn reset(&mut self, encoder: &mut wgpu::CommandEncoder);
+    fn num_particles(&self) -> u32;
+    fn grid(&self) -> [u32; 3];
+}
+
+macro_rules! impl_solver_ops {
+    ($t:ty, $grid:expr) => {
+        impl SolverOps for $t {
+            fn dt(&self) -> f32 {
+                self.scene.dt
+            }
+            fn settle_time(&self) -> f32 {
+                self.scene.config.settle_time
+            }
+            fn controls_at(&self, t: f32) -> Controls {
+                self.scene.config.controls_at(t)
+            }
+            fn set_controls(&mut self, queue: &wgpu::Queue, c: Controls) {
+                <$t>::set_controls(self, queue, c)
+            }
+            fn record(&self, encoder: &mut wgpu::CommandEncoder, substeps: u32, timer: Option<&mut GpuTimer>) {
+                <$t>::record(self, encoder, substeps, timer)
+            }
+            fn record_stats(&mut self, encoder: &mut wgpu::CommandEncoder) {
+                <$t>::record_stats(self, encoder)
+            }
+            fn begin_frame(&mut self) {
+                <$t>::begin_frame(self)
+            }
+            fn after_submit(&mut self) {
+                <$t>::after_submit(self)
+            }
+            fn stats(&self) -> Option<GpuStats> {
+                <$t>::stats(self)
+            }
+            fn save_snapshot(&self, encoder: &mut wgpu::CommandEncoder) {
+                <$t>::save_snapshot(self, encoder)
+            }
+            fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
+                <$t>::reset(self, encoder)
+            }
+            fn num_particles(&self) -> u32 {
+                self.num_particles
+            }
+            fn grid(&self) -> [u32; 3] {
+                $grid(&self.scene.grid)
+            }
+        }
+    };
+}
+
+impl_solver_ops!(Solver, |g: &[u32; 2]| [g[0], g[1], 1]);
+impl_solver_ops!(Solver3, |g: &[u32; 3]| *g);
+
+enum World {
+    Two { solver: Solver, renderer: Renderer, camera: Camera, pending: Vec<CutSegment> },
+    Three { solver: Solver3, renderer: Renderer3, camera: Camera3, pending: Vec<CutSegment3> },
+}
+
+impl World {
+    fn solver(&self) -> &dyn SolverOps {
+        match self {
+            World::Two { solver, .. } => solver,
+            World::Three { solver, .. } => solver,
+        }
+    }
+
+    fn solver_mut(&mut self) -> &mut dyn SolverOps {
+        match self {
+            World::Two { solver, .. } => solver,
+            World::Three { solver, .. } => solver,
+        }
+    }
+
+    fn dim(&self) -> Dim {
+        match self {
+            World::Two { .. } => Dim::Two,
+            World::Three { .. } => Dim::Three,
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        match self {
+            World::Two { pending, .. } => pending.clear(),
+            World::Three { pending, .. } => pending.clear(),
+        }
+    }
 }
 
 pub struct Simulator {
     ctx: GpuContext,
     presenter: Presenter,
-    solver: Solver,
-    renderer: Renderer,
+    world: World,
+    config2: SceneConfig,
+    config3: Scene3Config,
     timer: Option<GpuTimer>,
-    camera: Camera,
     paused: bool,
     pending_reset: bool,
+    color_mode: ColorMode,
     /// Upper bound on substeps per frame; beyond it the simulation slows down.
     pub max_substeps: u32,
     /// Simulated seconds per real second.
@@ -99,7 +234,6 @@ pub struct Simulator {
     settled: bool,
     pub brush: Brush,
     pointer: Option<PointerState>,
-    pending_cuts: Vec<CutSegment>,
 }
 
 impl Simulator {
@@ -108,23 +242,23 @@ impl Simulator {
         surface: wgpu::Surface<'static>,
         width: u32,
         height: u32,
+        dim: Dim,
     ) -> Result<Self, InitError> {
         let ctx = GpuContext::new(instance, Some(&surface)).await?;
         let presenter = Presenter::new(&ctx, surface, width, height)?;
-        let config = SceneConfig::default();
-        let solver = Solver::new(&ctx.device, Scene::build(config));
-        let renderer = Renderer::new(&ctx.device, presenter.config.format, &solver);
+        let (config2, config3) = (SceneConfig::default(), Scene3Config::default());
+        let world = Self::build_world(&ctx, &presenter, dim, &config2, &config3, ColorMode::default());
         let timer = ctx.timestamps.then(|| GpuTimer::new(&ctx.device, &ctx.queue, 4));
-        let camera = Camera::fit(config.domain, width, height);
         Ok(Self {
             ctx,
             presenter,
-            solver,
-            renderer,
+            world,
+            config2,
+            config3,
             timer,
-            camera,
             paused: false,
             pending_reset: false,
+            color_mode: ColorMode::default(),
             max_substeps: 160,
             time_scale: 1.0,
             accumulator: 0.0,
@@ -135,63 +269,178 @@ impl Simulator {
             settled: false,
             brush: Brush::default(),
             pointer: None,
-            pending_cuts: Vec::new(),
         })
+    }
+
+    fn build_world(
+        ctx: &GpuContext,
+        presenter: &Presenter,
+        dim: Dim,
+        config2: &SceneConfig,
+        config3: &Scene3Config,
+        color_mode: ColorMode,
+    ) -> World {
+        let format = presenter.config.format;
+        match dim {
+            Dim::Two => {
+                let solver = Solver::new(&ctx.device, Scene::build(*config2));
+                let mut renderer = Renderer::new(&ctx.device, format, &solver);
+                renderer.color_mode = color_mode;
+                let camera = Camera::fit(config2.domain, presenter.config.width, presenter.config.height);
+                World::Two { solver, renderer, camera, pending: Vec::new() }
+            }
+            Dim::Three => {
+                let solver = Solver3::new(&ctx.device, Scene3::build(*config3));
+                let mut renderer = Renderer3::new(&ctx.device, format, &solver);
+                renderer.color_mode = color_mode;
+                World::Three { solver, renderer, camera: Camera3::fit(config3.domain), pending: Vec::new() }
+            }
+        }
+    }
+
+    /// Rebuild the current world from its configuration (also resets the simulation).
+    fn rebuild(&mut self, dim: Dim) {
+        // Keep the 3D camera orientation across rebuilds of the same dimension.
+        let old_cam = match &self.world {
+            World::Three { camera, .. } => Some(*camera),
+            _ => None,
+        };
+        self.world = Self::build_world(&self.ctx, &self.presenter, dim, &self.config2, &self.config3, self.color_mode);
+        if let (World::Three { camera, .. }, Some(old)) = (&mut self.world, old_cam) {
+            let fresh = *camera;
+            *camera = Camera3 { target: fresh.target, radius: fresh.radius, ..old };
+        }
+        self.sim_time = 0.0;
+        self.accumulator = 0.0;
+        self.settled = false;
+        self.pointer = None;
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.ctx.adapter_info
     }
 
-    pub fn config(&self) -> SceneConfig {
-        self.solver.scene.config
+    pub fn dim(&self) -> Dim {
+        self.world.dim()
     }
 
-    /// Rebuild the scene with a new configuration (also resets the simulation).
-    pub fn set_config(&mut self, config: SceneConfig) {
-        if config == self.solver.scene.config {
-            return;
+    pub fn set_dim(&mut self, dim: Dim) {
+        if dim != self.dim() {
+            self.rebuild(dim);
         }
-        self.solver = Solver::new(&self.ctx.device, Scene::build(config));
-        self.renderer.bind_solver(&self.ctx.device, &self.solver);
-        self.camera = Camera::fit(config.domain, self.presenter.config.width, self.presenter.config.height);
-        self.sim_time = 0.0;
-        self.accumulator = 0.0;
-        self.settled = false;
-        self.pending_cuts.clear();
     }
 
-    fn to_world(&self, px: [f32; 2]) -> [f32; 2] {
-        self.camera.screen_to_world(px, self.presenter.config.width, self.presenter.config.height)
+    pub fn config(&self) -> SceneConfig {
+        self.config2
+    }
+
+    pub fn config3(&self) -> Scene3Config {
+        self.config3
+    }
+
+    /// Set the 2D configuration (rebuilds if the 2D world is active and it changed).
+    pub fn set_config(&mut self, config: SceneConfig) {
+        if config != self.config2 {
+            self.config2 = config;
+            if self.dim() == Dim::Two {
+                self.rebuild(Dim::Two);
+            }
+        }
+    }
+
+    /// Set the 3D configuration (rebuilds if the 3D world is active and it changed).
+    pub fn set_config3(&mut self, config: Scene3Config) {
+        if config != self.config3 {
+            self.config3 = config;
+            if self.dim() == Dim::Three {
+                self.rebuild(Dim::Three);
+            }
+        }
+    }
+
+    fn size(&self) -> [u32; 2] {
+        [self.presenter.config.width, self.presenter.config.height]
+    }
+
+    fn held(&self) -> f32 {
+        self.pointer.as_ref().map_or(0.0, |p| p.held)
     }
 
     fn current_radius(&self) -> f32 {
-        let held = self.pointer.as_ref().map_or(0.0, |p| p.held);
-        (self.brush.radius + self.brush.growth * held).min(self.brush.max_radius)
+        let r = (self.brush.radius + self.brush.growth * self.held()).min(self.brush.max_radius);
+        match &self.world {
+            World::Two { .. } => r,
+            // In 3D the brush must be at least a cell wide to catch any particles.
+            World::Three { .. } => self.brush.radius.max(self.config3.dx),
+        }
     }
 
-    fn push_cut(&mut self, a: [f32; 2], b: [f32; 2]) {
+    fn current_depth(&self) -> f32 {
+        if self.brush.material_mask == CutSegment::WEAK_ONLY {
+            return f32::INFINITY;
+        }
+        (self.brush.depth + self.brush.depth_growth * self.held()).min(self.config3.total_thickness() + 0.1)
+    }
+
+    /// Pixel → point on the snow (2D: world position; 3D: picked snow surface point).
+    fn pick(&self, px: [f32; 2]) -> Option<[f32; 3]> {
+        let size = self.size();
+        match &self.world {
+            World::Two { camera, .. } => {
+                let w = camera.screen_to_world(px, size[0], size[1]);
+                Some([w[0], w[1], 0.0])
+            }
+            World::Three { solver, camera, .. } => {
+                let s = &solver.scene;
+                camera.pick(px, size, &s.terrain, s.config.total_thickness(), s.config.domain)
+            }
+        }
+    }
+
+    fn push_cut(&mut self, a: [f32; 3], b: [f32; 3]) {
         // Cuts during settling would end up in the reset snapshot; ignore them.
-        if self.settled && self.pending_cuts.len() < solver::MAX_SEGMENTS {
-            let seg = CutSegment::new(a, b, self.current_radius(), self.brush.material_mask);
-            self.pending_cuts.push(seg);
+        if !self.settled {
+            return;
+        }
+        let (radius, depth, mask) = (self.current_radius(), self.current_depth(), self.brush.material_mask);
+        match &mut self.world {
+            World::Two { pending, .. } => {
+                if pending.len() < solver::MAX_SEGMENTS {
+                    pending.push(CutSegment::new([a[0], a[1]], [b[0], b[1]], radius, mask));
+                }
+            }
+            World::Three { solver, pending, .. } => {
+                if pending.len() < solver::MAX_SEGMENTS {
+                    // Project the snow-surface points onto the ground, as cut3d.wgsl expects.
+                    let t = &solver.scene.terrain;
+                    let ground = |p: [f32; 3]| {
+                        let (d, n) = (t.sdf(p), t.normal(p[0], p[2]));
+                        [p[0] - d * n[0], p[1] - d * n[1], p[2] - d * n[2]]
+                    };
+                    pending.push(CutSegment3::new(ground(a), ground(b), radius, depth, mask));
+                }
+            }
         }
     }
 
     /// Start cutting at a pixel position (device pixels, origin top-left).
     pub fn pointer_down(&mut self, px: [f32; 2]) {
-        let w = self.to_world(px);
-        self.pointer = Some(PointerState { last: w, held: 0.0 });
-        self.push_cut(w, w);
+        let hit = self.pick(px);
+        self.pointer = Some(PointerState { last: hit, held: 0.0 });
+        if let Some(h) = hit {
+            self.push_cut(h, h);
+        }
     }
 
     pub fn pointer_move(&mut self, px: [f32; 2]) {
-        let w = self.to_world(px);
-        if let Some(last) = self.pointer.as_ref().map(|p| p.last) {
-            self.push_cut(last, w);
-            if let Some(p) = &mut self.pointer {
-                p.last = w;
-            }
+        let Some(p) = &self.pointer else { return };
+        let last = p.last;
+        let hit = self.pick(px);
+        if let (Some(a), Some(b)) = (last, hit) {
+            self.push_cut(a, b);
+        }
+        if let Some(p) = &mut self.pointer {
+            p.last = hit;
         }
     }
 
@@ -199,16 +448,26 @@ impl Simulator {
         self.pointer = None;
     }
 
-    /// Cut along a world-space segment (for scripted experiments).
-    pub fn cut(&mut self, segment: CutSegment) {
-        if self.settled {
-            self.pending_cuts.push(segment);
+    /// Rotate the 3D camera (radians). No-op in 2D.
+    pub fn orbit(&mut self, d_yaw: f32, d_pitch: f32) {
+        if let World::Three { camera, .. } = &mut self.world {
+            camera.orbit(d_yaw, d_pitch);
         }
     }
 
-    /// Pixels per metre on screen (for drawing the brush outline in the UI).
+    /// Zoom the 3D camera (factor < 1 zooms in). No-op in 2D.
+    pub fn zoom(&mut self, factor: f32) {
+        if let World::Three { camera, .. } = &mut self.world {
+            camera.zoom(factor);
+        }
+    }
+
+    /// Screen pixels per metre (for drawing the brush outline in the UI).
     pub fn pixels_per_metre(&self) -> f32 {
-        self.presenter.config.width as f32 / self.camera.extent[0]
+        match &self.world {
+            World::Two { camera, .. } => self.presenter.config.width as f32 / camera.extent[0],
+            World::Three { camera, .. } => self.presenter.config.height as f32 / (2.0 * camera.half_height),
+        }
     }
 
     pub fn reset(&mut self) {
@@ -224,16 +483,18 @@ impl Simulator {
     }
 
     pub fn set_color_mode(&mut self, mode: ColorMode) {
-        self.renderer.color_mode = mode;
-    }
-
-    pub fn camera(&self) -> Camera {
-        self.camera
+        self.color_mode = mode;
+        match &mut self.world {
+            World::Two { renderer, .. } => renderer.color_mode = mode,
+            World::Three { renderer, .. } => renderer.color_mode = mode,
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
         self.presenter.resize(&self.ctx.device, width, height);
-        self.camera = Camera::fit(self.solver.scene.config.domain, width, height);
+        if let World::Two { camera, .. } = &mut self.world {
+            *camera = Camera::fit(self.config2.domain, width, height);
+        }
     }
 
     /// Number of substeps to run for `dt` real seconds (fixed solver dt, accumulated).
@@ -245,12 +506,12 @@ impl Simulator {
         }
         // Clamp so a backgrounded tab doesn't produce a giant catch-up.
         self.accumulator += dt.clamp(0.0, 1.0 / 30.0) * self.time_scale;
-        let step = self.solver.scene.dt;
+        let step = self.world.solver().dt();
         let wanted = (self.accumulator / step).floor() as u32;
         let mut n = wanted.min(self.max_substeps);
         self.throttled = wanted > self.max_substeps;
         if !self.settled {
-            let to_settle = ((self.solver.scene.config.settle_time - self.sim_time) / step).ceil().max(1.0);
+            let to_settle = ((self.world.solver().settle_time() - self.sim_time) / step).ceil().max(1.0);
             n = n.min(to_settle as u32);
         }
         self.accumulator = if self.throttled { 0.0 } else { self.accumulator - n as f32 * step };
@@ -262,7 +523,7 @@ impl Simulator {
         if let Some(t) = &mut self.timer {
             t.begin_frame();
         }
-        self.solver.begin_frame();
+        self.world.solver_mut().begin_frame();
         let Some(frame) = self.presenter.acquire(&self.ctx.device) else {
             return;
         };
@@ -271,42 +532,59 @@ impl Simulator {
             self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
         if self.pending_reset {
-            self.solver.reset(&mut encoder);
+            self.world.solver_mut().reset(&mut encoder);
             self.pending_reset = false;
-            self.sim_time = if self.settled { self.solver.scene.config.settle_time } else { 0.0 };
+            self.sim_time = if self.settled { self.world.solver().settle_time() } else { 0.0 };
             self.accumulator = 0.0;
-            self.pending_cuts.clear();
+            self.world.clear_pending();
         }
 
-        // Holding the pointer still keeps cutting, with a growing radius.
-        if let Some(last) = self.pointer.as_ref().map(|p| p.last) {
+        // Holding the pointer still keeps cutting (2D: wider, 3D: deeper).
+        if let Some(last) = self.pointer.as_ref().and_then(|p| p.last) {
             self.push_cut(last, last);
-            if let Some(p) = &mut self.pointer {
-                p.held += dt;
-            }
         }
-        if !self.pending_cuts.is_empty() {
-            self.solver.record_cut(&self.ctx.queue, &mut encoder, &self.pending_cuts);
-            self.pending_cuts.clear();
+        if let Some(p) = &mut self.pointer {
+            p.held += dt;
+        }
+        let queue = &self.ctx.queue;
+        match &mut self.world {
+            World::Two { solver, pending, .. } if !pending.is_empty() => {
+                solver.record_cut(queue, &mut encoder, pending);
+                pending.clear();
+            }
+            World::Three { solver, pending, .. } if !pending.is_empty() => {
+                solver.record_cut(queue, &mut encoder, pending);
+                pending.clear();
+            }
+            _ => {}
         }
 
         let substeps = self.plan_substeps(dt);
-        let controls = self.solver.scene.config.controls_at(self.sim_time);
-        self.solver.set_controls(&self.ctx.queue, controls);
-        self.solver.record(&mut encoder, substeps, self.timer.as_mut());
-        self.sim_time += substeps as f32 * self.solver.scene.dt;
+        let solver = self.world.solver_mut();
+        let controls = solver.controls_at(self.sim_time);
+        solver.set_controls(&self.ctx.queue, controls);
+        solver.record(&mut encoder, substeps, self.timer.as_mut());
+        self.sim_time += substeps as f32 * solver.dt();
         self.last_substeps = substeps;
-        if !self.settled && self.sim_time >= self.solver.scene.config.settle_time - 1e-6 {
-            self.solver.save_snapshot(&mut encoder);
+        if !self.settled && self.sim_time >= solver.settle_time() - 1e-6 {
+            solver.save_snapshot(&mut encoder);
             self.settled = true;
             log::info!("snowpack settled at t = {:.2} s", self.sim_time);
         }
-        self.solver.record_stats(&mut encoder);
+        solver.record_stats(&mut encoder);
 
-        let size = [self.presenter.config.width, self.presenter.config.height];
+        let size = self.size();
         let ts = self.timer.as_mut().and_then(|t| t.render_pass());
-        self.renderer.prepare(&self.ctx.queue, size, &self.camera, &self.solver);
-        self.renderer.draw(&mut encoder, &view, &self.solver, ts);
+        match &mut self.world {
+            World::Two { solver, renderer, camera, .. } => {
+                renderer.prepare(&self.ctx.queue, size, camera, solver);
+                renderer.draw(&mut encoder, &view, solver, ts);
+            }
+            World::Three { solver, renderer, camera, .. } => {
+                renderer.prepare(&self.ctx.queue, size, camera, solver);
+                renderer.draw(&self.ctx.device, &mut encoder, &view, size, solver, ts);
+            }
+        }
 
         if let Some(t) = &self.timer {
             t.resolve(&mut encoder);
@@ -315,7 +593,7 @@ impl Simulator {
         if let Some(t) = &mut self.timer {
             t.after_submit();
         }
-        self.solver.after_submit();
+        self.world.solver_mut().after_submit();
         self.ctx.queue.present(frame);
 
         // Drive map_async callbacks on native; a no-op on WebGPU.
@@ -324,18 +602,22 @@ impl Simulator {
     }
 
     pub fn stats(&self) -> FrameStats {
+        let solver = self.world.solver();
         FrameStats {
             gpu_ms: self.timer.as_ref().and_then(|t| t.last_ms()),
             frame: self.frame,
-            particles: self.solver.num_particles,
-            grid: self.solver.scene.grid,
+            particles: solver.num_particles(),
+            grid: solver.grid(),
             substeps: self.last_substeps,
-            dt: self.solver.scene.dt,
+            dt: solver.dt(),
             sim_time: self.sim_time,
+            settle_time: solver.settle_time(),
             throttled: self.throttled,
             status: self.status(),
-            gpu: self.solver.stats().unwrap_or_default(),
+            gpu: solver.stats().unwrap_or_default(),
             brush_radius: self.current_radius(),
+            brush_depth: self.current_depth(),
+            dim: self.dim(),
         }
     }
 
@@ -343,7 +625,7 @@ impl Simulator {
         if !self.settled {
             return Status::Settling;
         }
-        match self.solver.stats() {
+        match self.world.solver().stats() {
             Some(s) if s.moving_fraction() > 0.15 => Status::Avalanche,
             Some(s) if s.weak_failed_fraction() > 0.01 || s.slab_moving > 0 => Status::Cracking,
             _ => Status::Stable,

@@ -24,6 +24,7 @@
         <dt>CPU</dt><dd id="cpu-ms">–</dd>
         <dt>Particles</dt><dd id="particles">–</dd>
         <dt>Grid</dt><dd id="grid">–</dd>
+        <dt>Cut depth</dt><dd id="cut-depth">–</dd>
         <dt>Substeps</dt><dd id="substeps">–</dd>
         <dt>Sim time</dt><dd id="sim-time">–</dd>
         <dt>Slab moving</dt><dd id="slab-moving">–</dd>
@@ -39,6 +40,14 @@
         <button id="reset" title="R">Reset</button>
       </div>
 
+      <label>
+        <span class="row">Mode</span>
+        <select id="dimension">
+          <option value="3" selected>3D slope</option>
+          <option value="2">2D cross-section</option>
+        </select>
+      </label>
+
       <div class="section">Saw</div>
       <label class="check">
         <input id="weak-only" type="checkbox" /> Weak layer only (saw test)
@@ -47,28 +56,28 @@
         <span class="row">Brush size <output id="brush-value"></output></span>
         <input id="brush" type="range" min="0.05" max="0.5" step="0.01" value="0.12" />
       </label>
-      <p class="hint">Drag to cut. Hold still to cut deeper.</p>
+      <p class="hint" id="saw-hint">Drag to cut. Hold still to cut deeper.</p>
 
       <div class="section">Snowpack <span class="hint">(rebuilds)</span></div>
       <label>
         <span class="row">Slope angle <output id="slope-value"></output></span>
-        <input id="slope" type="range" min="20" max="55" step="0.5" value="38" />
+        <input id="slope" type="range" min="20" max="55" step="0.5" value="42" />
       </label>
       <label>
         <span class="row">Weak layer strength <output id="weak-value"></output></span>
-        <input id="weak" type="range" min="4" max="30" step="0.5" value="12" />
+        <input id="weak" type="range" min="4" max="40" step="0.5" value="15" />
       </label>
       <label>
         <span class="row">Slab thickness <output id="slab-value"></output></span>
         <input id="slab" type="range" min="0.4" max="2" step="0.05" value="1" />
       </label>
+      <label id="bowl-row">
+        <span class="row">Gully <output id="bowl-value"></output></span>
+        <input id="bowl" type="range" min="0" max="0.05" step="0.0025" value="0.01" />
+      </label>
       <label>
         <span class="row">Resolution</span>
-        <select id="quality">
-          <option value="0.1" selected>Medium (dx 0.10 m)</option>
-          <option value="0.07">High (dx 0.07 m)</option>
-          <option value="0.05">Ultra (dx 0.05 m)</option>
-        </select>
+        <select id="quality"></select>
       </label>
 
       <div class="section">View</div>

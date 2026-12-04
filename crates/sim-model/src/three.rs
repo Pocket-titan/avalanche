@@ -3,7 +3,7 @@
 //! Axes: x = down the fall line, y = up, z = across the slope.
 //! The terrain functions are mirrored exactly in `sim-core/shaders/common3d.wgsl`.
 
-use crate::{Controls, Layer, SceneConfig, material_id, presets};
+use crate::{Controls, Layer, SceneConfig, SnowMaterial, material_id, presets};
 
 /// Heightfield: the 2D slope profile along x, plus a cross-slope bowl and gentle roughness.
 ///
@@ -83,16 +83,19 @@ pub struct Scene3Config {
 }
 
 impl Default for Scene3Config {
+    /// Calibrated with `sim-native --pst3`: stable when untouched, releases from a
+    /// ~2 m full-width weak-layer cut (1 m does not). See PLAN.md.
     fn default() -> Self {
         Self {
-            slope_deg: 38.0,
-            domain: [30.0, 18.0, 12.0],
+            slope_deg: 42.0,
+            domain: [30.0, 24.0, 12.0],
             dx: 0.25,
             ppc_axis: 2,
-            // Thicker than 2D: the weak zone must still span ≥ 2 cells at dx 0.25.
+            // The weak zone must span ≥ 3 cells (as in 2D) or MPM's grid coupling glues the
+            // slab to the base across it: 0.75 m at dx 0.25.
             layers: [
                 Layer { thickness: 0.25, material: presets::BASE },
-                Layer { thickness: 0.5, material: presets::WEAK },
+                Layer { thickness: 0.75, material: SnowMaterial { p0: 15.0e3, ..presets::WEAK } },
                 Layer { thickness: 1.0, material: presets::SLAB },
             ],
             ground_friction: 2.0,

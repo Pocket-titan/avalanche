@@ -211,16 +211,27 @@ pub(crate) fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEnt
     layout_entry(binding, wgpu::BufferBindingType::Storage { read_only })
 }
 
-/// Build a bind group layout plus one compute pipeline per entry point.
-pub(crate) fn compute_pipelines(
+/// Build a bind group layout plus one compute pipeline per entry point (2D module).
+fn compute_pipelines(
     device: &wgpu::Device,
     label: &str,
     source: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
     entry_points: &[&str],
 ) -> (wgpu::BindGroupLayout, Vec<wgpu::ComputePipeline>) {
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
     let module = shader::module(device, label, source);
+    pipelines_for_module(device, label, &module, entries, entry_points)
+}
+
+/// Build a bind group layout plus one compute pipeline per entry point of `module`.
+pub(crate) fn pipelines_for_module(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    entries: &[wgpu::BindGroupLayoutEntry],
+    entry_points: &[&str],
+) -> (wgpu::BindGroupLayout, Vec<wgpu::ComputePipeline>) {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[Some(&layout)],
@@ -232,7 +243,7 @@ pub(crate) fn compute_pipelines(
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
-                module: &module,
+                module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,

@@ -61,7 +61,7 @@ async function main() {
 
   let sim: Simulator;
   try {
-    sim = await Simulator.create(canvas);
+    sim = await Simulator.create(canvas, 3);
   } catch (e) {
     showError(`Could not initialise the GPU: ${e instanceof Error ? e.message : e}`);
     return;
@@ -77,17 +77,37 @@ async function main() {
   const brush = $("brush-outline");
   let brushPx = 0;
   const devicePos = (e: PointerEvent): [number, number] => [e.offsetX * dpr(), e.offsetY * dpr()];
+  // Left button cuts; right button (or shift + left) orbits the 3D camera; wheel zooms.
+  let orbiting = false;
+  let lastPos: [number, number] = [0, 0];
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
-    sim.pointerDown(...devicePos(e));
+    lastPos = devicePos(e);
+    orbiting = e.button === 2 || (e.button === 0 && e.shiftKey);
+    if (!orbiting && e.button === 0) sim.pointerDown(...lastPos);
   });
   canvas.addEventListener("pointermove", (e) => {
-    brush.hidden = false;
+    brush.hidden = orbiting;
     brush.style.left = `${e.clientX}px`;
     brush.style.top = `${e.clientY}px`;
-    if (e.buttons & 1) sim.pointerMove(...devicePos(e));
+    const p = devicePos(e);
+    if (orbiting) sim.orbit(p[0] - lastPos[0], p[1] - lastPos[1]);
+    else if (e.buttons & 1) sim.pointerMove(...p);
+    lastPos = p;
   });
-  const up = () => sim.pointerUp();
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      sim.zoom(Math.exp(e.deltaY * 0.001));
+    },
+    { passive: false },
+  );
+  const up = () => {
+    orbiting = false;
+    sim.pointerUp();
+  };
   canvas.addEventListener("pointerup", up);
   canvas.addEventListener("pointercancel", up);
   canvas.addEventListener("pointerleave", () => (brush.hidden = true));
@@ -116,13 +136,57 @@ async function main() {
     sim.setWeakLayerOnly((e.target as HTMLInputElement).checked),
   );
   bindRange("brush", (v) => `${(v * 100).toFixed(0)} cm`, (v) => sim.setBrushRadius(v));
+  $<HTMLInputElement>("brush").max = "1";
   // Scene rebuilds are debounced so dragging a slider doesn't rebuild every tick.
   bindRange("slope", (v) => `${v.toFixed(1)}°`, (v) => sim.setSlopeDeg(v), 150);
   bindRange("weak", (v) => `${v.toFixed(1)} kPa`, (v) => sim.setWeakStrength(v), 150);
   bindRange("slab", (v) => `${v.toFixed(2)} m`, (v) => sim.setSlabThickness(v), 150);
   bindRange("speed", (v) => `${v.toFixed(2)}×`, (v) => sim.setTimeScale(v));
+  const QUALITY: Record<number, [string, number, boolean][]> = {
+    2: [
+      ["Medium (dx 0.10 m)", 0.1, true],
+      ["High (dx 0.07 m)", 0.07, false],
+      ["Ultra (dx 0.05 m)", 0.05, false],
+    ],
+    3: [
+      ["Low (dx 0.35 m)", 0.35, false],
+      ["Medium (dx 0.25 m)", 0.25, true],
+      ["High (dx 0.20 m)", 0.2, false],
+    ],
+  };
   const quality = $<HTMLSelectElement>("quality");
+  const fillQuality = (dim: number) => {
+    quality.replaceChildren(
+      ...QUALITY[dim].map(([label, dx, selected]) => new Option(label, String(dx), selected, selected)),
+    );
+  };
   quality.addEventListener("change", () => sim.setCellSize(Number(quality.value)));
+  bindRange("bowl", (v) => (v === 0 ? "flat" : `${(v * 100).toFixed(1)}`), (v) => sim.setBowl(v), 150);
+  // Each mode has its own calibrated defaults (see PLAN.md); load them on switch.
+  const DEFAULTS: Record<number, { slope: number; weak: number }> = {
+    2: { slope: 38, weak: 12 },
+    3: { slope: 42, weak: 15 },
+  };
+  const setSlider = (id: string, v: number) => {
+    const input = $<HTMLInputElement>(id);
+    input.value = String(v);
+    input.dispatchEvent(new Event("input"));
+  };
+  const dimension = $<HTMLSelectElement>("dimension");
+  const applyDimension = () => {
+    const dim = Number(dimension.value);
+    sim.setDimension(dim);
+    setSlider("slope", DEFAULTS[dim].slope);
+    setSlider("weak", DEFAULTS[dim].weak);
+    fillQuality(dim);
+    $("bowl-row").hidden = dim !== 3;
+    $("saw-hint").textContent =
+      dim === 3
+        ? "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom."
+        : "Drag to cut. Hold still to cut wider.";
+  };
+  dimension.addEventListener("change", applyDimension);
+  applyDimension();
   const colorMode = $<HTMLSelectElement>("color-mode");
   colorMode.addEventListener("change", () => sim.setColorMode(Number(colorMode.value)));
 
@@ -130,7 +194,7 @@ async function main() {
   const frameMs = new Rolling();
   const cpuMs = new Rolling();
   const ids = [
-    "fps", "gpu-ms", "cpu-ms", "particles", "grid", "substeps", "sim-time",
+    "fps", "gpu-ms", "cpu-ms", "particles", "grid", "cut-depth", "substeps", "sim-time",
     "slab-moving", "weak-failed", "max-speed",
   ];
   const el = Object.fromEntries(ids.map((id) => [id, $(id)]));
@@ -166,7 +230,9 @@ async function main() {
       el["gpu-ms"].textContent = Number.isNaN(s.gpuMs) ? "n/a" : `${s.gpuMs.toFixed(2)} ms`;
       el["cpu-ms"].textContent = `${cpuMs.mean.toFixed(2)} ms`;
       el["particles"].textContent = s.particles.toLocaleString();
-      el["grid"].textContent = `${s.gridW}×${s.gridH}`;
+      el["grid"].textContent = s.gridD > 1 ? `${s.gridW}×${s.gridH}×${s.gridD}` : `${s.gridW}×${s.gridH}`;
+      el["cut-depth"].textContent =
+        s.dim === 2 ? "–" : Number.isFinite(s.brushDepth) ? `${s.brushDepth.toFixed(2)} m` : "weak layer";
       el["substeps"].textContent = `${s.substeps} × ${s.dtMs.toFixed(2)} ms`;
       el["substeps"].classList.toggle("warn", s.throttled);
       el["substeps"].title = s.throttled ? "Substep cap reached: running slower than real time" : "";

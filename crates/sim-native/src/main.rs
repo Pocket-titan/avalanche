@@ -1,23 +1,25 @@
 //! Native desktop runner: same `sim-core` as the web build, in a winit window.
 //! Useful for a fast dev loop and GPU debuggers/profilers.
 //!
-//! Keys: Space = pause, R = reset, C = toggle colour mode, Esc = quit.
+//! Mouse: left-drag = cut, right-drag = orbit (3D), wheel = zoom (3D).
+//! Keys: Space = pause, R = reset, C = cycle colour mode, Esc = quit. `--2d` for the cross-section.
 //! `--bench` runs a headless solver benchmark instead.
 //! `--pst [weak_p0_kPa] [slope_deg]` runs a headless propagation-saw-test sweep.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use sim_core::{ColorMode, CutSegment, GpuContext, Scene, SceneConfig, Simulator, Solver};
+use sim_core::{ColorMode, CutSegment, Dim, GpuContext, Scene, SceneConfig, Simulator, Solver, Solver3};
 use sim_model::material_id;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 struct App {
     instance: wgpu::Instance,
+    dim: Dim,
     state: Option<State>,
 }
 
@@ -28,6 +30,9 @@ struct State {
     title_timer: Instant,
     frames_since_title: u32,
     color_mode: ColorMode,
+    cursor: [f32; 2],
+    cutting: bool,
+    orbiting: bool,
 }
 
 impl ApplicationHandler for App {
@@ -46,7 +51,7 @@ impl ApplicationHandler for App {
         );
         let size = window.inner_size();
         let surface = self.instance.create_surface(window.clone()).expect("create surface");
-        let sim = pollster::block_on(Simulator::new(&self.instance, surface, size.width, size.height))
+        let sim = pollster::block_on(Simulator::new(&self.instance, surface, size.width, size.height, self.dim))
             .unwrap_or_else(|e| panic!("GPU init failed: {e}"));
         let now = Instant::now();
         self.state = Some(State {
@@ -56,6 +61,9 @@ impl ApplicationHandler for App {
             title_timer: now,
             frames_since_title: 0,
             color_mode: ColorMode::Layers,
+            cursor: [0.0; 2],
+            cutting: false,
+            orbiting: false,
         });
     }
 
@@ -80,11 +88,44 @@ impl ApplicationHandler for App {
             } => match c.as_str() {
                 "r" => s.sim.reset(),
                 "c" => {
-                    s.color_mode = if s.color_mode == ColorMode::Layers { ColorMode::Speed } else { ColorMode::Layers };
+                    s.color_mode = match s.color_mode {
+                        ColorMode::Layers => ColorMode::Speed,
+                        ColorMode::Speed => ColorMode::Softening,
+                        ColorMode::Softening => ColorMode::Layers,
+                    };
                     s.sim.set_color_mode(s.color_mode);
                 }
                 _ => {}
             },
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = [position.x as f32, position.y as f32];
+                if s.orbiting {
+                    s.sim.orbit((p[0] - s.cursor[0]) * 0.006, (p[1] - s.cursor[1]) * 0.006);
+                }
+                if s.cutting {
+                    s.sim.pointer_move(p);
+                }
+                s.cursor = p;
+            }
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => {
+                    s.cutting = true;
+                    s.sim.pointer_down(s.cursor);
+                }
+                (MouseButton::Left, ElementState::Released) => {
+                    s.cutting = false;
+                    s.sim.pointer_up();
+                }
+                (MouseButton::Right, st) => s.orbiting = st == ElementState::Pressed,
+                _ => {}
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                s.sim.zoom((-0.1 * lines).exp());
+            }
             WindowEvent::Resized(size) => s.sim.resize(size.width, size.height),
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
@@ -332,10 +373,138 @@ fn profile(weak_p0_kpa: f32, seconds: f32) {
     }
 }
 
+/// Headless 3D saw test: remove a full-width weak-layer band of length L (down the fall line)
+/// and report how much of the slab releases.
+fn pst3(weak_p0_kpa: f32, slope_deg: f32) {
+    use sim_core::CutSegment3;
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = Scene3Config { slope_deg, ..Default::default() };
+    config.layers[material_id::WEAK as usize].material.p0 = weak_p0_kpa * 1e3;
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config));
+    let terrain = solver.scene.terrain;
+    let dt = solver.scene.dt;
+    let advance3 = |solver: &mut Solver3, t: &mut f32, seconds: f32| {
+        let mut remaining = (seconds / dt).round() as u32;
+        while remaining > 0 {
+            let n = remaining.min(100);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, n, None);
+            ctx.queue.submit(Some(enc.finish()));
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            *t += n as f32 * dt;
+            remaining -= n;
+        }
+    };
+    let mut t = 0.0;
+    advance3(&mut solver, &mut t, config.settle_time);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.save_snapshot(&mut enc);
+    ctx.queue.submit(Some(enc.finish()));
+    println!(
+        "3D: slope {slope_deg}°, weak p0 = {weak_p0_kpa} kPa, {} particles, dx {} m",
+        solver.num_particles, config.dx
+    );
+    println!("{:>8} {:>10} {:>12} {:>12} {:>10}", "cut (m)", "removed", "weak failed", "slab moving", "max v");
+    let x0 = 0.4 * terrain.x_toe;
+    let d = config.domain[2];
+    for len in [0.0, 0.5, 1.0, 2.0, 4.0] {
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        solver.reset(&mut enc);
+        ctx.queue.submit(Some(enc.finish()));
+        if len > 0.0 {
+            let g = |z: f32| [x0, terrain.height(x0, z), z];
+            // A segment across the slope with lateral radius L/2 removes a band ≈ L long.
+            let seg = CutSegment3::new(g(0.0), g(d), 0.5 * len, f32::INFINITY, CutSegment::WEAK_ONLY);
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record_cut(&ctx.queue, &mut enc, &[seg]);
+            ctx.queue.submit(Some(enc.finish()));
+        }
+        let mut tt = config.settle_time;
+        advance3(&mut solver, &mut tt, 4.0);
+        let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+        if std::env::var("PST3_PROBE").is_ok() && len == 2.0 {
+            let parts = solver.read_particles(&ctx.device, &ctx.queue);
+            let weak: Vec<_> = parts.iter().filter(|p| p.material == material_id::WEAK).collect();
+            let full = weak.iter().filter(|p| p.damage >= 1.0).count();
+            let half = weak.iter().filter(|p| p.damage >= 0.5).count();
+            println!("  probe: weak {} particles, D>=0.5: {half}, D>=1: {full}", weak.len());
+            for b in 0..6 {
+                let (lo, hi) = (b as f32 * 5.0, b as f32 * 5.0 + 5.0);
+                let sl: Vec<_> =
+                    parts.iter().filter(|p| p.material == material_id::SLAB && p.x[0] >= lo && p.x[0] < hi).collect();
+                let wk: Vec<_> = weak.iter().filter(|p| p.x[0] >= lo && p.x[0] < hi).collect();
+                let mv = |v: &[f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let sv = sl.iter().map(|p| mv(&p.v)).sum::<f32>() / sl.len().max(1) as f32;
+                let wd = wk.iter().map(|p| p.damage).sum::<f32>() / wk.len().max(1) as f32;
+                let walpha = wk.iter().map(|p| p.alpha).sum::<f32>() / wk.len().max(1) as f32;
+                println!(
+                    "  x {lo:>4}-{hi:<4} slab n {:>6} |v| {sv:.3}  weak n {:>6} mean D {wd:.2} mean alpha {walpha:.3}",
+                    sl.len(),
+                    wk.len()
+                );
+            }
+        }
+        println!(
+            "{len:>8.2} {:>10} {:>11.1}% {:>11.1}% {:>8.3} m/s",
+            s.removed,
+            100.0 * s.weak_failed_fraction(),
+            100.0 * s.moving_fraction(),
+            s.max_speed()
+        );
+    }
+}
+
+/// Headless 3D benchmark.
+fn bench3() {
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    println!(
+        "{:>6} {:>10} {:>14} {:>10} {:>12} {:>14}",
+        "dx(m)", "particles", "grid", "dt(ms)", "ms/substep", "substeps@60Hz"
+    );
+    for dx in [0.35, 0.25, 0.2] {
+        let scene = Scene3::build(Scene3Config { dx, ..Default::default() });
+        let (dt, grid) = (scene.dt, scene.grid);
+        let mut solver = Solver3::new(&ctx.device, scene);
+        solver.set_controls(&ctx.queue, sim_model::Controls { gravity_scale: 1.0, damping_rate: 0.0, plastic: true });
+        let run = |n: u32| {
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, n, None);
+            ctx.queue.submit(Some(enc.finish()));
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        };
+        run(20);
+        let n = 200;
+        let t0 = Instant::now();
+        run(n);
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+        let needed = (1.0 / 60.0 / dt as f64).ceil();
+        println!(
+            "{dx:>6.2} {:>10} {:>14} {:>10.3} {ms:>12.4} {:>9.0} ({:.1} ms)",
+            solver.num_particles,
+            format!("{}x{}x{}", grid[0], grid[1], grid[2]),
+            dt * 1e3,
+            needed,
+            needed * ms
+        );
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--pst3") {
+        let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
+        return pst3(num(1, 12.0), num(2, 38.0));
+    }
+    if args.iter().any(|a| a == "--bench3") {
+        return bench3();
+    }
     if args.iter().any(|a| a == "--bench") {
         return bench();
     }
@@ -355,6 +524,7 @@ fn main() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
         event_loop.owned_display_handle(),
     )));
-    let mut app = App { instance, state: None };
+    let dim = if args.iter().any(|a| a == "--2d") { Dim::Two } else { Dim::Three };
+    let mut app = App { instance, dim, state: None };
     event_loop.run_app(&mut app).expect("run app");
 }

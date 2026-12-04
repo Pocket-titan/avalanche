@@ -54,7 +54,6 @@ impl Camera {
 }
 
 pub struct Renderer {
-    layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     background: wgpu::RenderPipeline,
@@ -135,7 +134,6 @@ impl Renderer {
         Self {
             background: pipeline("background", "bg_vs", "bg_fs"),
             particles: pipeline("particles", "pt_vs", "pt_fs"),
-            layout,
             uniforms,
             bind_group,
             color_mode: ColorMode::default(),
@@ -157,11 +155,6 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: solver.materials.as_entire_binding() },
             ],
         })
-    }
-
-    /// Point the renderer at a (re)built solver's particle buffer.
-    pub fn bind_solver(&mut self, device: &wgpu::Device, solver: &Solver) {
-        self.bind_group = Self::make_bind_group(device, &self.layout, &self.uniforms, solver);
     }
 
     /// Upload the view uniforms for this frame.

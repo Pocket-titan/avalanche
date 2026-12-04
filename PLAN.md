@@ -189,13 +189,51 @@ Known limitations / follow-ups:
 - [x] Critical cut length emerges; validate against PST literature values.
 - [x] Visualise damage, stress, velocity; release detection and stats.
 
-### Phase 3 — 3D
+### Phase 3 — 3D ✅
 - [x] Sparse grid (2D): p2g flags 8×8 node blocks, grid_update skips inactive ones.
       dx 0.05: 22.2 → 9.5 ms/frame; dx 0.1: 1.8 → 1.4 ms (M5 Pro).
-- [ ] Port the solver to 3D (sparse/bounded grid; memory budget for integrated GPUs).
-- [ ] Synthetic slope generator (angle, roughness, shape).
-- [ ] Draw a cut on the 3D surface (raycast pointer to snow surface → damage along path).
-- [ ] Quality presets (particle count, grid resolution, substeps, stiffness scaling).
+- [x] 3D solver (`mpm3d.wgsl`, `Solver3`): 27-node stencil, 4×4×4 sparse blocks, Jacobi-based
+      3×3 SVD, same snow model. Matches the f64 3D reference (`sim-ref::three`) to 0.4 mm through
+      settling, a cut and 200 plastic steps (3.3k particles yielding).
+- [x] Synthetic slope generator: slope profile + cross-slope gully (`bowl`) + roughness.
+- [x] Cutting on the 3D surface: pointer ray-marched to the snow surface; the saw removes
+      particles under the path down to a depth that grows while the pointer is held
+      (or the weak layer only, like a PST).
+- [x] Isometric orbit camera, terrain + soil walls (first version of the diorama box),
+      shaded sphere-sprite particles. Right-drag orbits, wheel zooms. 2D/3D switch in the UI.
+- [x] Quality presets (3D: dx 0.35 / 0.25 / 0.20).
+
+3D calibration (`sim-native --pst3 <weak_p0_kPa> <slope>`; full-width weak-layer cut of length L):
+
+| setup | behaviour |
+|---|---|
+| 38°, 12 kPa | weak layer fails spontaneously, but the slab stays buttressed by the runout |
+| 45°, 12 kPa | spontaneous release |
+| **42°, 15 kPa (3D default)** | stable; L = 1 m holds, **L = 2 m releases** (56% of slab) |
+| 42°, 18 kPa | L = 4 m releases |
+| 42–45°, 24 kPa | holds even at 4 m |
+
+Things learned:
+- 3D needs its own calibration: the weak zone must be ≥ 3 cells (0.75 m at dx 0.25), which
+  loads it more in shear, and the 30 m diorama slope is short, so runout buttressing matters
+  (stauchwall). The box was made taller (24 m) to lengthen the slope.
+- The 3D residual Drucker–Prager slope is matched in shear (√3·sin φ, like 2D); the
+  triaxial-compression match made debris ~5° too frictional and slabs never slid.
+
+Performance (`sim-native --bench3`, M5 Pro, solver only per 60 Hz frame):
+
+| dx | particles | grid | GPU ms/frame |
+|---|---|---|---|
+| 0.35 | 124k | 86×69×35 | 7.2 |
+| 0.25 (default) | 362k | 120×96×48 | 27.8 |
+| 0.20 | 733k | 150×120×60 | 65.3 |
+
+Follow-ups:
+- **Performance:** P2G (27 nodes × 4 atomics per particle) dominates. Try particle sorting +
+  workgroup-shared accumulation; consider making Low the default on integrated GPUs.
+- Particles sit on a regular lattice, so the surface shows terracing; Phase 4's screen-space
+  surface will hide it.
+- Picking uses the undeformed snow surface, so cutting debris after a release is approximate.
 
 ### Phase 4 — Visuals
 - [ ] Isometric diorama box with strata cutaway walls.

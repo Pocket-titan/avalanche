@@ -13,6 +13,8 @@ MLS-MPM on the GPU (WebGPU) with Rust + `wgpu`, and a TypeScript UI. See [PLAN.m
 
 ## Controls
 
+**Mode** switches between the 3D slope (default) and the 2D cross-section. In 3D: left-drag on
+the slope to cut (hold to cut deeper), right-drag (or shift-drag) to orbit, scroll to zoom.
 Drag on the snowpack to saw it; hold still to cut deeper. Tick **Weak layer only** to saw just
 the pink weak layer, like a Propagation Saw Test. Space = pause/play, R = reset to the settled
 snowpack. Sliders for slope, weak-layer strength, slab thickness, resolution and speed; colour by
@@ -24,8 +26,8 @@ layer, speed, or damage/compaction. Native app: Space, R, and C (colour mode).
 # Web (dev server, rebuilds wasm + reloads on .rs/.wgsl changes)
 cd web && npm install && npm run dev
 
-# Native window (same sim-core, Metal/Vulkan/DX12)
-cargo run -p sim-native
+# Native window (same sim-core, Metal/Vulkan/DX12); add -- --2d for the cross-section
+cargo run -p sim-native --release
 
 # Tests (includes GPU-vs-CPU solver comparison; skipped if no GPU is available)
 cargo test --workspace --release
@@ -33,8 +35,12 @@ cargo test --workspace --release
 # Headless solver benchmark
 cargo run -p sim-native --release -- --bench
 
-# Headless propagation saw test sweep: weak-layer p0 (kPa) and slope (deg)
+# Headless propagation saw test sweep: weak-layer p0 (kPa) and slope (deg); --pst3 for 3D
 cargo run -p sim-native --release -- --pst 12 38
+cargo run -p sim-native --release -- --pst3 15 42
+
+# 3D benchmark
+cargo run -p sim-native --release -- --bench3
 
 # Stress state of each layer after settling, relative to its yield surface
 cargo run -p sim-native --release -- --diag 12

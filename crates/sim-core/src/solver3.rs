@@ -1,0 +1,448 @@
+//! 3D GPU MLS-MPM solver. Same structure and API as the 2D `Solver`.
+
+use sim_model::three::{Scene3, Terrain3};
+use sim_model::{Controls, GRAVITY, SnowMaterial, material_id};
+
+use crate::readback::ReadbackRing;
+use crate::shader;
+use crate::solver::{GpuStats, MAX_SEGMENTS, MOVING_SPEED, bind, pipelines_for_module, storage, uniform};
+use crate::timer::GpuTimer;
+
+const FP_SCALE: f32 = 1.0e5;
+const WORKGROUP: u32 = 64;
+/// Sparse-grid block edge in nodes; must match `BLOCK` in mpm3d.wgsl.
+const BLOCK: u32 = 4;
+
+/// Must match `Particle3` in common3d.wgsl (144 bytes). Matrices are column-major with
+/// each column padded to 4 floats (WGSL `mat3x3<f32>` layout).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuParticle3 {
+    pub x: [f32; 3],
+    pub vol0: f32,
+    pub v: [f32; 3],
+    pub material: u32,
+    pub c: [f32; 12],
+    pub f: [f32; 12],
+    pub alpha: f32,
+    pub damage: f32,
+    pub _pad: [f32; 2],
+}
+
+impl GpuParticle3 {
+    /// Row-major 3x3 view of the padded column-major F.
+    pub fn f_rows(&self) -> [[f32; 3]; 3] {
+        let f = &self.f;
+        [[f[0], f[4], f[8]], [f[1], f[5], f[9]], [f[2], f[6], f[10]]]
+    }
+}
+
+/// Must match `Material` in material.wgsl (48 bytes), with 3D constants.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuMaterial3 {
+    mu: f32,
+    lambda: f32,
+    density: f32,
+    friction_m: f32,
+    beta: f32,
+    xi: f32,
+    kappa: f32,
+    alpha0: f32,
+    soften: f32,
+    m_res: f32,
+    _pad: [f32; 2],
+}
+
+impl From<&SnowMaterial> for GpuMaterial3 {
+    fn from(m: &SnowMaterial) -> Self {
+        let (mu, lambda) = m.lame();
+        Self {
+            mu,
+            lambda,
+            density: m.density,
+            friction_m: m.friction_m,
+            beta: m.cohesion_beta,
+            xi: m.hardening_xi,
+            kappa: m.bulk3(),
+            alpha0: m.alpha0_3(),
+            soften: m.softening_strain,
+            m_res: m.residual_m3(),
+            _pad: [0.0; 2],
+        }
+    }
+}
+
+/// Must match `Terrain3` in common3d.wgsl (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuTerrain3 {
+    pub slope_tan: f32,
+    pub x_toe: f32,
+    pub y_flat: f32,
+    pub blend: f32,
+    pub bowl: f32,
+    pub z_mid: f32,
+    pub rough: f32,
+    pub rough_kx: f32,
+    pub rough_kz: f32,
+    pub _pad: [f32; 3],
+}
+
+impl From<Terrain3> for GpuTerrain3 {
+    fn from(t: Terrain3) -> Self {
+        Self {
+            slope_tan: t.slope_tan,
+            x_toe: t.x_toe,
+            y_flat: t.y_flat,
+            blend: t.blend,
+            bowl: t.bowl,
+            z_mid: t.z_mid,
+            rough: t.rough,
+            rough_kx: t.rough_kx,
+            rough_kz: t.rough_kz,
+            _pad: [0.0; 3],
+        }
+    }
+}
+
+/// Must match `SimParams3` in mpm3d.wgsl (96 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SimParams3 {
+    grid: [u32; 3],
+    num_particles: u32,
+    dx: f32,
+    inv_dx: f32,
+    dt: f32,
+    fp_scale: f32,
+    gravity: f32,
+    friction: f32,
+    damping: f32,
+    plastic: u32,
+    terrain: GpuTerrain3,
+}
+
+/// A 3D saw segment. `a`/`b` lie on the ground surface; particles whose ground projection
+/// is within `radius` of the segment and whose depth below the snow surface is ≤ `depth`
+/// are removed. Must match `Segment3` in cut3d.wgsl (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CutSegment3 {
+    pub a: [f32; 3],
+    pub radius: f32,
+    pub b: [f32; 3],
+    pub depth: f32,
+    pub material_mask: u32,
+    pub _pad: [u32; 3],
+}
+
+impl CutSegment3 {
+    pub fn new(a: [f32; 3], b: [f32; 3], radius: f32, depth: f32, material_mask: u32) -> Self {
+        Self { a, radius, b, depth, material_mask, _pad: [0; 3] }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CutParams3 {
+    num_particles: u32,
+    num_segments: u32,
+    snow_thickness: f32,
+    _pad: u32,
+    terrain: GpuTerrain3,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct StatsParams {
+    num_particles: u32,
+    moving_speed: f32,
+    slab_material: u32,
+    weak_material: u32,
+}
+
+const _: () = assert!(size_of::<GpuParticle3>() == 144);
+const _: () = assert!(size_of::<GpuMaterial3>() == 48);
+const _: () = assert!(size_of::<GpuTerrain3>() == 48);
+const _: () = assert!(size_of::<SimParams3>() == 96);
+const _: () = assert!(size_of::<CutSegment3>() == 48);
+const _: () = assert!(size_of::<CutParams3>() == 64);
+
+const IDENTITY3: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+pub fn initial_particles3(scene: &Scene3) -> Vec<GpuParticle3> {
+    scene
+        .particles
+        .iter()
+        .map(|p| GpuParticle3 {
+            x: p.x,
+            vol0: p.vol0,
+            v: [0.0; 3],
+            material: p.material,
+            c: [0.0; 12],
+            f: IDENTITY3,
+            alpha: p.alpha,
+            damage: 0.0,
+            _pad: [0.0; 2],
+        })
+        .collect()
+}
+
+pub struct Solver3 {
+    pub scene: Scene3,
+    pub num_particles: u32,
+    pub particles: wgpu::Buffer,
+    pub materials: wgpu::Buffer,
+    snapshot: wgpu::Buffer,
+    params: SimParams3,
+    params_buffer: wgpu::Buffer,
+    mpm_group: wgpu::BindGroup,
+    p2g: wgpu::ComputePipeline,
+    grid_update: wgpu::ComputePipeline,
+    g2p: wgpu::ComputePipeline,
+    /// Block grid dimensions (grid_update dispatch is blocks.x·blocks.y × blocks.z).
+    blocks: [u32; 3],
+
+    cut_params: wgpu::Buffer,
+    segments: wgpu::Buffer,
+    cut_group: wgpu::BindGroup,
+    cut: wgpu::ComputePipeline,
+
+    stats_buffer: wgpu::Buffer,
+    stats_group: wgpu::BindGroup,
+    stats: wgpu::ComputePipeline,
+    stats_readback: ReadbackRing,
+}
+
+impl Solver3 {
+    pub fn new(device: &wgpu::Device, scene: Scene3) -> Self {
+        use wgpu::BufferUsages as U;
+        use wgpu::util::DeviceExt;
+        let init = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+        };
+        let empty = |label, size: u64, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+
+        let particles_init = initial_particles3(&scene);
+        let num_particles = particles_init.len() as u32;
+        let grid = scene.grid;
+        let grid_nodes = grid[0] as u64 * grid[1] as u64 * grid[2] as u64;
+        let blocks = grid.map(|g| g.div_ceil(BLOCK));
+        let num_blocks = blocks[0] * blocks[1] * blocks[2];
+        let dx = scene.config.dx;
+
+        let placeholder = [GpuParticle3::default()];
+        let particle_bytes: &[u8] =
+            bytemuck::cast_slice(if particles_init.is_empty() { &placeholder } else { &particles_init });
+        let particles = init("particles3", particle_bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+        let snapshot = init("particles3 snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
+        let mats: Vec<GpuMaterial3> = scene.config.layers.iter().map(|l| GpuMaterial3::from(&l.material)).collect();
+        let materials = init("materials3", bytemuck::cast_slice(&mats), U::STORAGE);
+
+        let params = SimParams3 {
+            grid,
+            num_particles,
+            dx,
+            inv_dx: 1.0 / dx,
+            dt: scene.dt,
+            fp_scale: FP_SCALE / scene.mass_ref,
+            gravity: -GRAVITY,
+            friction: scene.config.ground_friction,
+            damping: 1.0,
+            plastic: 1,
+            terrain: scene.terrain.into(),
+        };
+        let params_buffer = init("sim params3", bytemuck::bytes_of(&params), U::UNIFORM | U::COPY_DST);
+        let grid_fixed = empty("grid3 fixed-point", grid_nodes * 16, U::STORAGE);
+        let grid_v = empty("grid3 velocity", grid_nodes * 16, U::STORAGE);
+        let block_flags = empty("block3 flags", num_blocks as u64 * 4, U::STORAGE);
+
+        let module = shader::module3(device, "mpm3d.wgsl", include_str!("../shaders/mpm3d.wgsl"));
+        let (mpm_layout, mut mpm) = pipelines_for_module(
+            device,
+            "mpm3d.wgsl",
+            &module,
+            &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, true), storage(5, false)],
+            &["p2g", "grid_update", "g2p"],
+        );
+        let mpm_group =
+            bind(device, &mpm_layout, &[&params_buffer, &particles, &grid_fixed, &grid_v, &materials, &block_flags]);
+        let g2p = mpm.pop().unwrap();
+        let grid_update = mpm.pop().unwrap();
+        let p2g = mpm.pop().unwrap();
+
+        let cut_params = empty("cut params3", size_of::<CutParams3>() as u64, U::UNIFORM | U::COPY_DST);
+        let segments =
+            empty("cut segments3", (MAX_SEGMENTS * size_of::<CutSegment3>()) as u64, U::STORAGE | U::COPY_DST);
+        let module = shader::module3(device, "cut3d.wgsl", include_str!("../shaders/cut3d.wgsl"));
+        let (cut_layout, mut cut) = pipelines_for_module(
+            device,
+            "cut3d.wgsl",
+            &module,
+            &[uniform(0), storage(1, false), storage(2, true)],
+            &["cut"],
+        );
+        let cut_group = bind(device, &cut_layout, &[&cut_params, &particles, &segments]);
+
+        let stats_params = StatsParams {
+            num_particles,
+            moving_speed: MOVING_SPEED,
+            slab_material: material_id::SLAB,
+            weak_material: material_id::WEAK,
+        };
+        let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM);
+        let stats_buffer = empty("stats3", size_of::<GpuStats>() as u64, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+        let module = shader::module3(device, "stats3d.wgsl", include_str!("../shaders/stats3d.wgsl"));
+        let (stats_layout, mut stats) = pipelines_for_module(
+            device,
+            "stats3d.wgsl",
+            &module,
+            &[uniform(0), storage(1, true), storage(2, true), storage(3, false)],
+            &["stats_main"],
+        );
+        let stats_group = bind(device, &stats_layout, &[&stats_params, &particles, &materials, &stats_buffer]);
+        let stats_readback = ReadbackRing::new(device, size_of::<GpuStats>() as u64, "stats3 readback");
+
+        Self {
+            num_particles,
+            particles,
+            materials,
+            snapshot,
+            params,
+            params_buffer,
+            mpm_group,
+            p2g,
+            grid_update,
+            g2p,
+            blocks,
+            cut_params,
+            segments,
+            cut_group,
+            cut: cut.pop().unwrap(),
+            stats_buffer,
+            stats_group,
+            stats: stats.pop().unwrap(),
+            stats_readback,
+            scene,
+        }
+    }
+
+    pub fn set_controls(&mut self, queue: &wgpu::Queue, c: Controls) {
+        self.params.gravity = -GRAVITY * c.gravity_scale;
+        self.params.damping = (-c.damping_rate * self.scene.dt).exp();
+        self.params.plastic = c.plastic as u32;
+        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&self.params));
+    }
+
+    pub fn record(&self, encoder: &mut wgpu::CommandEncoder, substeps: u32, timer: Option<&mut GpuTimer>) {
+        if substeps == 0 || self.num_particles == 0 {
+            return;
+        }
+        let timestamp_writes = timer.and_then(|t| t.compute_pass());
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mpm3d"), timestamp_writes });
+        pass.set_bind_group(0, &self.mpm_group, &[]);
+        let pg = self.num_particles.div_ceil(WORKGROUP);
+        for _ in 0..substeps {
+            pass.set_pipeline(&self.p2g);
+            pass.dispatch_workgroups(pg, 1, 1);
+            pass.set_pipeline(&self.grid_update);
+            pass.dispatch_workgroups(self.blocks[0] * self.blocks[1], self.blocks[2], 1);
+            pass.set_pipeline(&self.g2p);
+            pass.dispatch_workgroups(pg, 1, 1);
+        }
+    }
+
+    pub fn record_cut(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, segments: &[CutSegment3]) {
+        let segments = &segments[..segments.len().min(MAX_SEGMENTS)];
+        if segments.is_empty() || self.num_particles == 0 {
+            return;
+        }
+        let params = CutParams3 {
+            num_particles: self.num_particles,
+            num_segments: segments.len() as u32,
+            snow_thickness: self.scene.config.total_thickness(),
+            _pad: 0,
+            terrain: self.scene.terrain.into(),
+        };
+        queue.write_buffer(&self.cut_params, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.segments, 0, bytemuck::cast_slice(segments));
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cut3d"), timestamp_writes: None });
+        pass.set_pipeline(&self.cut);
+        pass.set_bind_group(0, &self.cut_group, &[]);
+        pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
+    }
+
+    pub fn record_stats(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.num_particles == 0 {
+            return;
+        }
+        encoder.clear_buffer(&self.stats_buffer, 0, None);
+        {
+            let mut pass = encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("stats3d"), timestamp_writes: None });
+            pass.set_pipeline(&self.stats);
+            pass.set_bind_group(0, &self.stats_group, &[]);
+            pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
+        }
+        self.stats_readback.copy_from(encoder, &self.stats_buffer);
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.stats_readback.harvest();
+    }
+
+    pub fn after_submit(&mut self) {
+        self.stats_readback.after_submit();
+    }
+
+    pub fn stats(&self) -> Option<GpuStats> {
+        self.stats_readback.latest().map(bytemuck::pod_read_unaligned)
+    }
+
+    pub fn save_snapshot(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_buffer_to_buffer(&self.particles, 0, &self.snapshot, 0, self.particles.size());
+    }
+
+    pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_buffer_to_buffer(&self.snapshot, 0, &self.particles, 0, self.particles.size());
+        self.stats_readback.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_particles(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<GpuParticle3> {
+        let size = self.num_particles as u64 * size_of::<GpuParticle3>() as u64;
+        if size == 0 {
+            return Vec::new();
+        }
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle3 readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.particles, 0, &staging, 0, size);
+        queue.submit(Some(encoder.finish()));
+        staging.map_async(wgpu::MapMode::Read, .., |r| r.expect("map particles"));
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let out = bytemuck::cast_slice(&staging.get_mapped_range(..).expect("mapped range")).to_vec();
+        staging.unmap();
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_stats_blocking(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> GpuStats {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.record_stats(&mut encoder);
+        queue.submit(Some(encoder.finish()));
+        self.after_submit();
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        self.begin_frame();
+        self.stats().unwrap_or_default()
+    }
+}

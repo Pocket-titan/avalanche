@@ -125,10 +125,11 @@ impl SnowMaterial {
         lambda + 2.0 * mu / 3.0
     }
 
-    /// 3D Drucker–Prager slope matching Mohr–Coulomb in triaxial compression.
+    /// 3D Drucker–Prager slope. Matched to Mohr–Coulomb in plane strain / shear (√3·sin φ),
+    /// like 2D: a slab sliding on its bed is in shear, and the triaxial-compression match
+    /// (6 sin φ / (3 − sin φ)) would make debris behave ~5° more frictional than configured.
     pub fn residual_m3(&self) -> f32 {
-        let s = self.residual_friction_deg.to_radians().sin();
-        6.0 * s / (3.0 - s)
+        3f32.sqrt() * self.residual_friction_deg.to_radians().sin()
     }
 
     /// Initial α for the configured p0 (3D).

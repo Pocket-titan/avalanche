@@ -149,7 +149,7 @@ struct ViewUniforms3 {
     up_s: [f32; 3],
     terrain_step: f32,
     depth_s: [f32; 3],
-    time: f32,
+    snow_scale: f32,
     right: [f32; 3],
     half_w: f32,
     up: [f32; 3],
@@ -174,6 +174,13 @@ struct ViewUniforms3 {
 const _: () = assert!(size_of::<ViewUniforms3>() == 256);
 
 const SHADOW_SIZE: u32 = 2048;
+/// Resolution of the snow-surface textures relative to the screen. The smoothed surface has no
+/// fine detail, so half resolution looks the same at a quarter of the cost.
+pub const SNOW_SCALE: f32 = 0.5;
+
+fn snow_size(size: [u32; 2]) -> [u32; 2] {
+    size.map(|s| ((s as f32 * SNOW_SCALE).ceil() as u32).max(1))
+}
 /// Every n-th particle emits powder; must match POWDER_STRIDE in render3d.wgsl.
 const POWDER_STRIDE: u32 = 8;
 const EYE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -185,6 +192,8 @@ const NO_SNOW: f64 = -1.0e9;
 struct Targets {
     size: [u32; 2],
     depth: wgpu::TextureView,
+    /// Terrain depth at snow-texture resolution, for depth-testing particles there.
+    depth_snow: wgpu::TextureView,
     eye_raw: wgpu::TextureView,
     albedo: wgpu::TextureView,
     eye_tmp: wgpu::TextureView,
@@ -207,6 +216,8 @@ pub struct Renderer3 {
     sky: wgpu::RenderPipeline,
     terrain: wgpu::RenderPipeline,
     walls: wgpu::RenderPipeline,
+    terrain_depth: wgpu::RenderPipeline,
+    walls_depth: wgpu::RenderPipeline,
     particles: wgpu::RenderPipeline,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
@@ -461,6 +472,14 @@ impl Renderer3 {
                     depth: main_depth,
                 },
             ),
+            terrain_depth: build(
+                &layout_main,
+                PipelineSpec { label: "terrain3 depth", vs: "terrain_vs", fs: None, targets: &[], depth: main_depth },
+            ),
+            walls_depth: build(
+                &layout_main,
+                PipelineSpec { label: "walls3 depth", vs: "wall_vs", fs: None, targets: &[], depth: main_depth },
+            ),
             particles: build(
                 &layout_main,
                 PipelineSpec {
@@ -497,7 +516,12 @@ impl Renderer3 {
                     label: "composite",
                     vs: "fullscreen_vs",
                     fs: Some("composite_fs"),
-                    targets: &screen,
+                    // Coverage → alpha: soft snow silhouettes from the half-resolution mask.
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                     depth: None,
                 },
             ),
@@ -530,10 +554,12 @@ impl Renderer3 {
     fn targets(&mut self, device: &wgpu::Device, size: [u32; 2]) -> &Targets {
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             let depth = render_texture(device, "depth3", size, DEPTH_FORMAT);
-            let eye_raw = render_texture(device, "eye depth raw", size, EYE_DEPTH_FORMAT);
-            let albedo = render_texture(device, "albedo", size, ALBEDO_FORMAT);
-            let eye_tmp = render_texture(device, "eye depth tmp", size, EYE_DEPTH_FORMAT);
-            let eye_smooth = render_texture(device, "eye depth smooth", size, EYE_DEPTH_FORMAT);
+            let ss = snow_size(size);
+            let depth_snow = render_texture(device, "depth3 snow", ss, DEPTH_FORMAT);
+            let eye_raw = render_texture(device, "eye depth raw", ss, EYE_DEPTH_FORMAT);
+            let albedo = render_texture(device, "albedo", ss, ALBEDO_FORMAT);
+            let eye_tmp = render_texture(device, "eye depth tmp", ss, EYE_DEPTH_FORMAT);
+            let eye_smooth = render_texture(device, "eye depth smooth", ss, EYE_DEPTH_FORMAT);
             // Binding order: raw, smooth, albedo, blur input.
             let group = |views: [&wgpu::TextureView; 4]| {
                 let entries: Vec<_> = views
@@ -556,6 +582,7 @@ impl Renderer3 {
             self.targets = Some(Targets {
                 size,
                 depth,
+                depth_snow,
                 eye_raw,
                 albedo,
                 eye_tmp,
@@ -605,7 +632,7 @@ impl Renderer3 {
             up_s: scale(up, 1.0 / cam.half_height),
             terrain_step: TERRAIN_STEP,
             depth_s: scale(eye, 1.0 / (4.0 * cam.radius)),
-            time: self.time,
+            snow_scale: snow_size(size)[0] as f32 / size[0].max(1) as f32,
             right,
             half_w,
             up,
@@ -613,7 +640,7 @@ impl Renderer3 {
             eye,
             radius: cam.radius,
             light,
-            px_per_m: size[1] as f32 / (2.0 * cam.half_height),
+            px_per_m: snow_size(size)[1] as f32 / (2.0 * cam.half_height),
             light_right_s: scale(lr, 1.0 / light_r),
             blur_world: 2.6 * spacing,
             light_up_s: scale(lu, 1.0 / light_r),
@@ -622,10 +649,10 @@ impl Renderer3 {
             light_depth_s: scale(light, 1.0 / (2.0 * light_r)),
             powder_speed: 1.5,
             light_center: [0.5 * d[0], 0.5 * d[1], 0.5 * d[2]],
-            res_x: size[0] as f32,
+            res_x: snow_size(size)[0] as f32,
             terrain: (&scene.terrain).into(),
             domain: d,
-            res_y: size[1] as f32,
+            res_y: snow_size(size)[1] as f32,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
     }
@@ -693,12 +720,28 @@ impl Renderer3 {
             pass.set_pipeline(&self.walls);
             pass.draw(0..wall_verts, 0..1);
         }
-        // 3. Particles → eye depth + albedo (depth-tested against the terrain).
+        // 3a. Terrain depth at snow-texture resolution (particles are depth-tested against it).
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("snow depth prep"),
+                color_attachments: &[],
+                depth_stencil_attachment: depth(&t.depth_snow, wgpu::LoadOp::Clear(1.0)),
+                timestamp_writes: None,
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.group0, &[]);
+            pass.set_bind_group(1, &self.group_shadow, &[]);
+            pass.set_pipeline(&self.terrain_depth);
+            pass.draw(0..terrain_verts, 0..1);
+            pass.set_pipeline(&self.walls_depth);
+            pass.draw(0..wall_verts, 0..1);
+        }
+        // 3b. Particles → eye depth + albedo.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("particles3"),
                 color_attachments: &[color(&t.eye_raw, no_snow), color(&t.albedo, clear)],
-                depth_stencil_attachment: depth(&t.depth, wgpu::LoadOp::Load),
+                depth_stencil_attachment: depth(&t.depth_snow, wgpu::LoadOp::Load),
                 timestamp_writes: ts!("particles"),
                 ..Default::default()
             });

@@ -18,7 +18,7 @@ struct View3 {
     up_s: vec3<f32>,          // camera up / half-height     (world → NDC y)
     terrain_step: f32,
     depth_s: vec3<f32>,       // eye / (4·radius)            (world → depth)
-    time: f32,
+    snow_scale: f32,          // snow-surface textures size / screen size (e.g. 0.5)
     right: vec3<f32>,
     half_w: f32,              // visible half-width (m)
     up: vec3<f32>,
@@ -26,7 +26,7 @@ struct View3 {
     eye: vec3<f32>,           // unit vector from look_at towards the eye
     radius: f32,              // scene bounding radius (m)
     light: vec3<f32>,         // unit vector towards the sun
-    px_per_m: f32,
+    px_per_m: f32,            // snow-texture pixels per metre
     light_right_s: vec3<f32>, // sun camera basis, scaled to [-1, 1]
     blur_world: f32,          // bilateral filter radius (m)
     light_up_s: vec3<f32>,
@@ -34,7 +34,7 @@ struct View3 {
     light_depth_s: vec3<f32>,
     powder_speed: f32,        // speed above which particles emit powder (m/s)
     light_center: vec3<f32>,
-    res_x: f32,
+    res_x: f32,               // snow-texture resolution
     terrain: Terrain3,
     domain: vec3<f32>,
     res_y: f32,
@@ -418,8 +418,9 @@ fn blur_v_fs(in: FsOut) -> @location(0) f32 {
 
 // ---- composite: shaded snow surface -----------------------------------------------------
 
-fn surface_point(coord: vec2<i32>, e: f32) -> vec3<f32> {
-    let ndc = vec2<f32>((f32(coord.x) + 0.5) / view.res_x * 2.0 - 1.0, 1.0 - (f32(coord.y) + 0.5) / view.res_y * 2.0);
+/// World position of the snow surface at snow-texture position `hp` (texel centres at integers).
+fn surface_point_f(hp: vec2<f32>, e: f32) -> vec3<f32> {
+    let ndc = vec2<f32>((hp.x + 0.5) / view.res_x * 2.0 - 1.0, 1.0 - (hp.y + 0.5) / view.res_y * 2.0);
     return view.look_at + view.right * (ndc.x * view.half_w) + view.up * (ndc.y * view.half_h) + view.eye * e;
 }
 
@@ -428,30 +429,57 @@ fn smooth_depth(coord: vec2<i32>) -> f32 {
     return textureLoad(tex_depth_smooth, clamp(coord, vec2<i32>(0), size - 1), 0).r;
 }
 
-/// Surface normal from neighbouring smoothed depths. On each axis it uses the side with the
-/// smaller depth jump so silhouettes don't smear; missing neighbours count as a huge jump.
-fn surface_normal(coord: vec2<i32>, e: f32) -> vec3<f32> {
-    let p = surface_point(coord, e);
-    let ex1 = smooth_depth(coord + vec2<i32>(1, 0));
-    let ex0 = smooth_depth(coord - vec2<i32>(1, 0));
-    let ey1 = smooth_depth(coord + vec2<i32>(0, 1));
-    let ey0 = smooth_depth(coord - vec2<i32>(0, 1));
+fn raw_depth(coord: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(tex_depth_raw));
+    return textureLoad(tex_depth_raw, clamp(coord, vec2<i32>(0), size - 1), 0).r;
+}
+
+/// Bilinear smoothed depth at a continuous snow-texture position, renormalised over the texels
+/// that contain snow. Returns (depth, covered weight).
+fn depth_bilinear(hp: vec2<f32>) -> vec2<f32> {
+    let base = vec2<i32>(floor(hp));
+    let f = hp - floor(hp);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let d = smooth_depth(base + o);
+        if is_snow(d) {
+            sum += w * d;
+            wsum += w;
+        }
+    }
+    if wsum <= 0.0 {
+        return vec2<f32>(NO_SNOW, 0.0);
+    }
+    return vec2<f32>(sum / wsum, wsum);
+}
+
+/// Surface normal from interpolated depths one texel away; on each axis the side with the smaller
+/// depth jump is used so silhouettes don't smear.
+fn surface_normal_f(hp: vec2<f32>, e: f32) -> vec3<f32> {
+    let p = surface_point_f(hp, e);
+    let ex1 = depth_bilinear(hp + vec2<f32>(1.0, 0.0)).x;
+    let ex0 = depth_bilinear(hp - vec2<f32>(1.0, 0.0)).x;
+    let ey1 = depth_bilinear(hp + vec2<f32>(0.0, 1.0)).x;
+    let ey0 = depth_bilinear(hp - vec2<f32>(0.0, 1.0)).x;
     let jx1 = select(1e9, abs(ex1 - e), is_snow(ex1));
     let jx0 = select(1e9, abs(ex0 - e), is_snow(ex0));
     let jy1 = select(1e9, abs(ey1 - e), is_snow(ey1));
     let jy0 = select(1e9, abs(ey0 - e), is_snow(ey0));
     var dx = view.right;
     if jx1 < jx0 && jx1 < 1e8 {
-        dx = surface_point(coord + vec2<i32>(1, 0), ex1) - p;
+        dx = surface_point_f(hp + vec2<f32>(1.0, 0.0), ex1) - p;
     } else if jx0 < 1e8 {
-        dx = p - surface_point(coord - vec2<i32>(1, 0), ex0);
+        dx = p - surface_point_f(hp - vec2<f32>(1.0, 0.0), ex0);
     }
     // Screen y grows downwards: build dy pointing "up" so (dx, dy, eye) is right-handed.
     var dy = view.up;
     if jy1 < jy0 && jy1 < 1e8 {
-        dy = p - surface_point(coord + vec2<i32>(0, 1), ey1);
+        dy = p - surface_point_f(hp + vec2<f32>(0.0, 1.0), ey1);
     } else if jy0 < 1e8 {
-        dy = surface_point(coord - vec2<i32>(0, 1), ey0) - p;
+        dy = surface_point_f(hp - vec2<f32>(0.0, 1.0), ey0) - p;
     }
     var n = normalize(cross(dx, dy));
     if dot(n, view.eye) < 0.0 {
@@ -496,17 +524,36 @@ fn snow_ao(coord: vec2<i32>, e: f32) -> f32 {
 
 @fragment
 fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
-    let coord = vec2<i32>(in.pos.xy);
-    if !is_snow(textureLoad(tex_depth_raw, coord, 0).r) {
+    // The snow textures are lower resolution than the screen: sample them continuously.
+    let hp = in.pos.xy * view.snow_scale - 0.5;
+    // Coverage from the raw (unsmoothed) mask, bilinear: soft, non-blocky silhouettes.
+    let base = vec2<i32>(floor(hp));
+    let f = hp - floor(hp);
+    var coverage = 0.0;
+    var nearest = base;
+    var best = -1.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        if is_snow(raw_depth(base + o)) {
+            coverage += w;
+            if w > best {
+                best = w;
+                nearest = base + o;
+            }
+        }
+    }
+    if coverage < 0.02 {
         discard;
     }
-    let e = smooth_depth(coord);
-    let p = surface_point(coord, e);
+    let de = depth_bilinear(hp);
+    let e = select(smooth_depth(nearest), de.x, de.y > 0.0);
+    let p = surface_point_f(hp, e);
     // Fine grain: a little world-space noise on the normal and the albedo.
     let grain = vec3<f32>(value_noise(p * 14.0), value_noise(p * 14.0 + 11.0), value_noise(p * 14.0 + 23.0)) - 0.5;
-    let n = normalize(surface_normal(coord, e) + grain * 0.12);
-    let albedo = textureLoad(tex_albedo, coord, 0).rgb * (1.0 - 0.04 * value_noise(p * 6.0));
-    let ao = snow_ao(coord, e);
+    let n = normalize(surface_normal_f(hp, e) + grain * 0.12);
+    let albedo = textureLoad(tex_albedo, nearest, 0).rgb * (1.0 - 0.04 * value_noise(p * 6.0));
+    let ao = snow_ao(nearest, e);
 
     let vis = sun_visibility(p, n);
     let ndl = dot(n, view.light);
@@ -527,7 +574,7 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     if hash3(floor(p * 30.0)) > 0.997 && ndh > 0.9 && vis > 0.5 {
         c += SUN * 2.5 * smoothstep(0.9, 1.0, ndh);
     }
-    return vec4<f32>(tonemap(c), 1.0);
+    return vec4<f32>(tonemap(c), smoothstep(0.0, 0.75, coverage));
 }
 
 // ---- powder cloud -------------------------------------------------------------------------

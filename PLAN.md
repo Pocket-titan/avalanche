@@ -343,8 +343,14 @@ time to **90–100% of real time at 120 fps**, ~12 ms GPU per frame at 1.5× ren
 - "Sim speed" in the stats panel (% of real time, or "at rest").
 - Native solver-only cost per 60 Hz frame (`--bench3`): dx 0.35 → 1.2 ms, dx 0.25 → 4.7 ms
   (was 39.9 ms before the first perf pass), dx 0.20 → 12.5 ms.
-- Next levers if needed: half-resolution screen-space passes, sorted particles + shared-memory
-  scatter, shadow-map caching while only part of the scene moves.
+- **Half-resolution snow pipeline**: terrain depth, particle depth/albedo and both blur passes
+  run at 0.5× screen resolution; the full-resolution composite samples them bilinearly (depth
+  renormalised over snow texels, coverage → alpha for soft silhouettes). Relative to the
+  unchanged scene pass, particles/blur/composite got ~3× cheaper.
+- Note for measuring: GPU timings vary a lot with other GPU-heavy apps running; compare passes
+  within one run, or use interleaved A/B binaries natively.
+- Next levers if needed: sorted particles + shared-memory scatter, shadow-map caching while
+  only part of the scene moves, a cheaper AO (fewer taps or half-res).
 
 Triggers added: skier (drawn track, 6 m/s, person-sized load) and explosive (crater + radial
 kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (buttons, Q/E).

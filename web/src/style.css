@@ -18,7 +18,8 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; }
   color: #dbe4f0;
 }
 #stats { top: 12px; left: 12px; min-width: 210px; max-width: 250px; }
-#controls { top: 12px; right: 12px; width: 240px; display: flex; flex-direction: column; gap: 10px; }
+#controls { top: 12px; right: 12px; width: 300px; display: flex; flex-direction: column; gap: 10px;
+  max-height: calc(100vh - 24px); overflow-y: auto; }
 
 .title { font-weight: 600; margin-bottom: 6px; letter-spacing: 0.02em; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
@@ -71,3 +72,37 @@ button:hover { background: rgba(255, 255, 255, 0.14); }
 
 label[hidden] { display: none; }
 .breakdown { grid-column: 1 / -1; text-align: left; color: #7f8ea3; font-size: 11px; }
+
+button.icon { flex: 0 0 32px; font-weight: 700; }
+button.small { font-size: 12px; padding: 3px 8px; flex: none; }
+
+/* Layer editor */
+.layers { display: flex; flex-direction: column; gap: 4px; }
+.layer { display: grid; grid-template-columns: 14px 1fr 54px auto; gap: 5px; align-items: center; }
+.layer .swatch { width: 14px; height: 22px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.25); }
+.layer select, .layer input { font: inherit; font-size: 12px; min-width: 0; width: 100%; color: inherit;
+  background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); border-radius: 4px; padding: 2px 4px; }
+.layer .ops { display: flex; gap: 2px; }
+.layer .ops button { padding: 1px 5px; font-size: 11px; flex: none; }
+.layer.weak select { border-color: rgba(214, 128, 196, 0.7); }
+
+/* Help dialog */
+dialog#help-dialog {
+  max-width: 640px; max-height: 86vh; overflow-y: auto; padding: 18px 24px;
+  color: #dbe4f0; background: #121b2c; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;
+  line-height: 1.5; font-size: 14px;
+}
+dialog#help-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
+dialog h2 { margin: 0 0 10px; font-size: 19px; }
+dialog h3 { margin: 16px 0 4px; font-size: 15px; color: #b8c6d8; }
+dialog ul { padding-left: 20px; margin: 4px 0; }
+dialog .note { color: #8c9bb0; font-size: 12.5px; }
+dialog .close { position: sticky; float: right; top: 0; font-size: 20px; line-height: 1; padding: 2px 9px; }
+.diagram { width: 100%; height: auto; border-radius: 6px; background: linear-gradient(#3a5f9c, #9fb7d8); }
+.diagram .t { font: 600 13px ui-sans-serif, system-ui; fill: #f3f6fb; }
+.diagram .td { fill: #23314d; }
+.diagram .tw { fill: #fff; }
+dl.kinds { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 6px 0; }
+dl.kinds dt { display: flex; align-items: center; gap: 6px; font-weight: 600; color: #dbe4f0; white-space: nowrap; }
+dl.kinds dt span { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+dl.kinds dd { margin: 0; text-align: left; color: #b0bdcf; }

@@ -3,7 +3,7 @@
 //! Axes: x = down the fall line, y = up, z = across the slope.
 //! The terrain functions are mirrored exactly in `sim-core/shaders/common3d.wgsl`.
 
-use crate::{Controls, JITTER, Layer, SceneConfig, SnowMaterial, jitter, material_id, presets};
+use crate::{Controls, JITTER, Scenario, SceneConfig, Snowpack, jitter};
 
 /// Heightfield: the 2D slope profile along x, plus a cross-slope bowl and gentle roughness.
 ///
@@ -72,7 +72,7 @@ pub struct Scene3Config {
     pub dx: f32,
     pub ppc_axis: u32,
     /// Bottom to top: base, weak layer, slab.
-    pub layers: [Layer; material_id::COUNT],
+    pub layers: Snowpack,
     pub ground_friction: f32,
     pub bowl: f32,
     pub roughness: f32,
@@ -93,11 +93,7 @@ impl Default for Scene3Config {
             ppc_axis: 2,
             // The weak zone must span ≥ 3 cells (as in 2D) or MPM's grid coupling glues the
             // slab to the base across it: 0.75 m at dx 0.25.
-            layers: [
-                Layer { thickness: 0.25, material: presets::BASE },
-                Layer { thickness: 0.75, material: SnowMaterial { p0: 15.0e3, ..presets::WEAK } },
-                Layer { thickness: 1.0, material: presets::SLAB },
-            ],
+            layers: Scenario::Classic.snowpack(0.75, 15.0e3),
             ground_friction: 2.0,
             bowl: 0.01,
             roughness: 0.15,
@@ -206,7 +202,7 @@ impl Scene3 {
 
         let max_wave = config.layers.iter().map(|l| l.material.wave_speed()).fold(0.0, f32::max);
         let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
-        let mass_ref = vol0 * config.layers[material_id::SLAB as usize].material.density;
+        let mass_ref = vol0 * config.layers.iter().map(|l| l.material.density).fold(0.0, f32::max);
         Self { config, terrain, particles, grid, dt, mass_ref }
     }
 

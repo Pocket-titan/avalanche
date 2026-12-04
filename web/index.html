@@ -39,6 +39,7 @@
       <div class="buttons">
         <button id="pause" title="Space">Pause</button>
         <button id="reset" title="R">Reset</button>
+        <button id="help" class="icon" title="How avalanches work">?</button>
       </div>
 
       <label>
@@ -66,12 +67,14 @@
       </label>
       <label>
         <span class="row">Weak layer strength <output id="weak-value"></output></span>
-        <input id="weak" type="range" min="4" max="40" step="0.5" value="15" />
+        <input id="weak" type="range" min="4" max="80" step="0.5" value="15" />
       </label>
       <label>
-        <span class="row">Slab thickness <output id="slab-value"></output></span>
-        <input id="slab" type="range" min="0.4" max="2" step="0.05" value="1" />
+        <span class="row">Scenario</span>
+        <select id="scenario"></select>
       </label>
+      <div id="layers" class="layers" aria-label="Snowpack layers, top to bottom"></div>
+      <button id="add-layer" class="small">+ Add layer on top</button>
       <label id="bowl-row">
         <span class="row">Gully <output id="bowl-value"></output></span>
         <input id="bowl" type="range" min="0" max="0.05" step="0.0025" value="0.01" />
@@ -95,6 +98,70 @@
         <input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" />
       </label>
     </aside>
+
+    <dialog id="help-dialog">
+      <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+      <h2>How slab avalanches happen</h2>
+      <svg viewBox="0 0 520 210" class="diagram" role="img"
+           aria-label="Cross-section of a snowpack on a slope: slab on top of a weak layer on top of the bed surface; a crack in the weak layer lets the slab release.">
+        <defs>
+          <linearGradient id="g-ground" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#6b5848" /><stop offset="1" stop-color="#3f342b" />
+          </linearGradient>
+        </defs>
+        <polygon points="0,40 520,190 520,210 0,210" fill="url(#g-ground)" />
+        <polygon points="0,22 520,172 520,190 0,40" fill="#bcc8de" />
+        <polygon points="0,10 520,160 520,172 0,22" fill="#d680c4" />
+        <polygon points="0,-30 520,120 520,160 0,10" fill="#f6f8fc" stroke="#c9d3e4" />
+        <path d="M250,84 l6,-13 l-5,-12 l7,-17" stroke="#33415c" stroke-width="2.5" fill="none" />
+        <path d="M252,89 L430,140" stroke="#e23d3d" stroke-width="3" stroke-dasharray="7 5" />
+        <text x="12" y="198" class="t">ground</text>
+        <text x="380" y="178" class="t">bed surface</text>
+        <text x="380" y="155" class="t tw">weak layer</text>
+        <text x="380" y="120" class="t td">slab</text>
+        <text x="290" y="88" class="t td">crack spreads →</text>
+        <text x="262" y="56" class="t td">crown</text>
+      </svg>
+      <p>A <b>slab avalanche</b> releases when a cohesive layer of snow, the <b>slab</b>, sits on a
+        thin, fragile <b>weak layer</b>. If the weak layer fails, a crack runs through it, sometimes
+        for hundreds of metres, and the whole slab loses its support at once. It breaks away at the
+        top (the <b>crown</b>) and slides on the <b>bed surface</b> below.</p>
+      <h3>The three ingredients</h3>
+      <ul>
+        <li><b>A slab:</b> well-bonded snow that holds together and carries a crack. Wind-packed snow
+          makes the most dangerous slabs.</li>
+        <li><b>A weak layer:</b> fragile crystals that bond poorly, such as buried surface hoar
+          (feathery frost that formed on the surface and was snowed over) or sugary facets. They can
+          stay weak for weeks.</li>
+        <li><b>A steep enough slope:</b> most slab avalanches start on slopes of about 30–45°. Below
+          about 30°, the broken slab doesn't overcome friction; on very steep slopes, snow sluffs off
+          before thick slabs can build up.</li>
+      </ul>
+      <h3>Triggers and cracks</h3>
+      <p>A skier, a cornice drop or extra load from new snow stresses the weak layer locally. If the
+        damaged area grows past a <b>critical length</b>, the crack becomes self-sustaining and
+        spreads on its own. Avalanche forecasters test this with a <b>Propagation Saw Test</b>: they
+        saw along the weak layer in a snow pit and measure how long the cut must be before the crack
+        runs by itself.</p>
+      <h3>Snow layers</h3>
+      <dl class="kinds" id="help-kinds"></dl>
+      <h3>In this simulator</h3>
+      <ul>
+        <li><b>Drag</b> across the snow to saw it; hold still to cut deeper. Tick <b>Weak layer
+          only</b> to saw just the weak layer, like a saw test.</li>
+        <li><b>Weak layer strength</b>: weaker layers need shorter cuts, and very weak layers fail by
+          themselves (a natural avalanche).</li>
+        <li><b>Slope angle</b>: try the same cut at 28° and at 42°. On the gentle slope the crack can
+          still spread, but the slab stays put.</li>
+        <li><b>Snowpack</b>: pick a scenario or build your own layers. The top layer is always drawn
+          white; weak layers are pink or purple.</li>
+        <li><b>Colour → Damage</b> shows where snow has fractured (red) or been compacted (blue).</li>
+      </ul>
+      <p class="note">The physics is a research-grade snow model (material point method with a
+        cohesive Cam-clay snow law), but simplified: snow is softer than in reality, layers are thicker
+        than real weak layers, and only the default snowpacks are calibrated. It shows how avalanches
+        work; it does not predict real slopes.</p>
+    </dialog>
 
     <div id="error" hidden></div>
 

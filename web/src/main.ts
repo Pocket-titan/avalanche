@@ -1,4 +1,5 @@
 import init, { Simulator } from "./wasm/sim_wasm.js";
+import { LayerEditor, fillKindHelp } from "./layers";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -126,6 +127,7 @@ async function main() {
   $("reset").addEventListener("click", () => sim.reset());
   window.addEventListener("keydown", (e) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if (document.querySelector("dialog[open]")) return;
     if (e.code === "Space") {
       e.preventDefault();
       togglePause();
@@ -138,11 +140,10 @@ async function main() {
     sim.setWeakLayerOnly((e.target as HTMLInputElement).checked),
   );
   bindRange("brush", (v) => `${(v * 100).toFixed(0)} cm`, (v) => sim.setBrushRadius(v));
-  $<HTMLInputElement>("brush").max = "1";
+  $<HTMLInputElement>("brush").max = "2";
   // Scene rebuilds are debounced so dragging a slider doesn't rebuild every tick.
   bindRange("slope", (v) => `${v.toFixed(1)}°`, (v) => sim.setSlopeDeg(v), 150);
   bindRange("weak", (v) => `${v.toFixed(1)} kPa`, (v) => sim.setWeakStrength(v), 150);
-  bindRange("slab", (v) => `${v.toFixed(2)} m`, (v) => sim.setSlabThickness(v), 150);
   bindRange("speed", (v) => `${v.toFixed(2)}×`, (v) => sim.setTimeScale(v));
   const QUALITY: Record<number, [string, number, boolean][]> = {
     2: [
@@ -165,21 +166,44 @@ async function main() {
   quality.addEventListener("change", () => sim.setCellSize(Number(quality.value)));
   bindRange("bowl", (v) => (v === 0 ? "flat" : `${(v * 100).toFixed(1)}`), (v) => sim.setBowl(v), 150);
   // Each mode has its own calibrated defaults (see PLAN.md); load them on switch.
-  const DEFAULTS: Record<number, { slope: number; weak: number }> = {
-    2: { slope: 38, weak: 12 },
-    3: { slope: 42, weak: 15 },
+  const DEFAULTS: Record<number, { slope: number }> = {
+    2: { slope: 38 },
+    3: { slope: 42 },
   };
   const setSlider = (id: string, v: number) => {
     const input = $<HTMLInputElement>(id);
     input.value = String(v);
     input.dispatchEvent(new Event("input"));
   };
+  const layers = new LayerEditor(
+    sim,
+    $("layers"),
+    $<HTMLSelectElement>("scenario"),
+    $<HTMLButtonElement>("add-layer"),
+  );
+  // Keep the strength slider in sync with the scenario's suggested value (no rebuild: the
+  // simulator already has it).
+  layers.onScenario = (kpa) => {
+    if (Number.isNaN(kpa)) return;
+    const input = $<HTMLInputElement>("weak");
+    input.value = String(kpa);
+    $("weak-value").textContent = `${kpa.toFixed(1)} kPa`;
+  };
+  // Help dialog.
+  const help = $<HTMLDialogElement>("help-dialog");
+  fillKindHelp($("help-kinds"));
+  $("help").addEventListener("click", () => help.showModal());
+  if (!localStorage.getItem("seen-help")) {
+    localStorage.setItem("seen-help", "1");
+    help.showModal();
+  }
+
   const dimension = $<HTMLSelectElement>("dimension");
   const applyDimension = () => {
     const dim = Number(dimension.value);
     sim.setDimension(dim);
     setSlider("slope", DEFAULTS[dim].slope);
-    setSlider("weak", DEFAULTS[dim].weak);
+    layers.loadScenario(0);
     fillQuality(dim);
     $("bowl-row").hidden = dim !== 3;
     $("saw-hint").textContent =

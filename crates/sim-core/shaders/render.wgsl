@@ -71,12 +71,6 @@ struct PtOut {
     @location(1) color: vec3<f32>,
 };
 
-const LAYER_COLORS = array<vec3<f32>, 3>(
-    vec3<f32>(0.70, 0.76, 0.86),  // base: dense, blue-grey
-    vec3<f32>(0.78, 0.45, 0.72),  // weak layer: highlighted
-    vec3<f32>(0.96, 0.97, 1.00),  // slab
-);
-
 fn particle_color(p: Particle) -> vec3<f32> {
     switch view.color_mode {
         case 1u: {
@@ -91,7 +85,7 @@ fn particle_color(p: Particle) -> vec3<f32> {
             return mix(c, vec3<f32>(0.9, 0.12, 0.08), p.damage);
         }
         default: {
-            return LAYER_COLORS[min(p.material, 2u)];
+            return material_color(materials[p.material]);
         }
     }
 }

@@ -246,12 +246,6 @@ struct PtOut {
     @location(2) eye_depth: f32,
 };
 
-const LAYER_COLORS = array<vec3<f32>, 3>(
-    vec3<f32>(0.80, 0.84, 0.92),  // base: dense, slightly blue
-    vec3<f32>(0.82, 0.50, 0.76),  // weak layer: highlighted
-    vec3<f32>(0.97, 0.98, 1.00),  // slab
-);
-
 fn particle_albedo(p: Particle3) -> vec3<f32> {
     switch view.color_mode {
         case 1u: {
@@ -265,7 +259,7 @@ fn particle_albedo(p: Particle3) -> vec3<f32> {
             return mix(c, vec3<f32>(0.9, 0.12, 0.08), p.damage);
         }
         default: {
-            return LAYER_COLORS[min(p.material, 2u)];
+            return material_color(materials[p.material]);
         }
     }
 }

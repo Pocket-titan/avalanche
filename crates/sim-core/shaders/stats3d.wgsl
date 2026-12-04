@@ -3,8 +3,8 @@
 struct StatsParams {
     num_particles: u32,
     moving_speed: f32,
-    slab_material: u32,
-    weak_material: u32,
+    _pad0: u32,
+    _pad1: u32,
 };
 
 struct Stats {
@@ -36,12 +36,13 @@ fn stats_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let speed = length(p.v);
     atomicMax(&stats.max_speed_bits, bitcast<u32>(speed));
-    if p.material == S.slab_material {
+    let role = materials[p.material].role;
+    if role == ROLE_SLAB {
         atomicAdd(&stats.slab_alive, 1u);
         if speed > S.moving_speed {
             atomicAdd(&stats.slab_moving, 1u);
         }
-    } else if p.material == S.weak_material {
+    } else if role == ROLE_WEAK {
         atomicAdd(&stats.weak_alive, 1u);
         if p.damage > 0.5 {
             atomicAdd(&stats.weak_failed, 1u);

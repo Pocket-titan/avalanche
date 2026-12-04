@@ -7,7 +7,10 @@
 /// Standard gravity (m/s²).
 pub const GRAVITY: f32 = 9.81;
 
+pub mod snowpack;
 pub mod three;
+
+pub use snowpack::{LayerKind, MAX_LAYERS, Role, Scenario, Snowpack};
 
 /// Fraction of the particle spacing by which initial positions are jittered. A perfect
 /// lattice shows up as moiré/contour bands where the smooth slope cuts through it.
@@ -156,12 +159,8 @@ impl SnowMaterial {
     }
 }
 
-/// Material ids (index into the material table). Order = bottom to top.
+/// Particle material ids are layer indices (bottom to top, < `MAX_LAYERS`).
 pub mod material_id {
-    pub const BASE: u32 = 0;
-    pub const WEAK: u32 = 1;
-    pub const SLAB: u32 = 2;
-    pub const COUNT: usize = 3;
     /// Removed particle (cut away). Skipped by the solver and renderer.
     pub const DEAD: u32 = u32::MAX;
 }
@@ -171,6 +170,11 @@ pub struct Layer {
     /// Thickness measured normal to the slope (m).
     pub thickness: f32,
     pub material: SnowMaterial,
+}
+
+impl Layer {
+    /// Placeholder for unused slots in a `Snowpack`.
+    pub const EMPTY: Layer = Layer { thickness: 0.0, material: presets::BASE };
 }
 
 /// Default layer materials. Stiffness is ~10–50× softer than real snow so the explicit
@@ -225,8 +229,8 @@ pub struct SceneConfig {
     pub dx: f32,
     /// Particles per cell along each axis.
     pub ppc_axis: u32,
-    /// Snowpack, bottom to top: base, weak layer, slab (indexed by `material_id`).
-    pub layers: [Layer; material_id::COUNT],
+    /// Snowpack, bottom to top (particle material id = layer index).
+    pub layers: Snowpack,
     /// Coulomb friction coefficient between snow and ground.
     pub ground_friction: f32,
     /// CFL number for the time step.
@@ -257,13 +261,9 @@ impl Default for SceneConfig {
             domain: [64.0, 40.0],
             dx: 0.1,
             ppc_axis: 2,
-            layers: [
-                Layer { thickness: 0.3, material: presets::BASE },
-                // A real weak layer is mm–cm thick; MPM needs ≥ ~3 cells to let it carry
-                // localized shear and to separate the slab from the base when it is sawn.
-                Layer { thickness: 0.3, material: presets::WEAK },
-                Layer { thickness: 1.0, material: presets::SLAB },
-            ],
+            // A real weak layer is mm–cm thick; MPM needs ≥ ~3 cells (0.3 m at dx 0.1) to let it
+            // carry localized shear and to separate the slab from the bed when it is sawn.
+            layers: Scenario::Classic.snowpack(0.3, 12.0e3),
             // Base snow is frozen to the ground: high enough to prevent glide up to ~60°.
             ground_friction: 2.0,
             cfl: 0.45,
@@ -369,7 +369,8 @@ impl Scene {
 
         let max_wave = config.layers.iter().map(|l| l.material.wave_speed()).fold(0.0, f32::max);
         let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
-        let mass_ref = vol0 * config.layers[material_id::SLAB as usize].material.density;
+        // Fixed-point normalisation: the heaviest particle keeps grid sums well inside i32.
+        let mass_ref = vol0 * config.layers.iter().map(|l| l.material.density).fold(0.0, f32::max);
         Self { config, terrain, particles, grid, dt, mass_ref }
     }
 
@@ -407,11 +408,11 @@ mod tests {
         for p in &s.particles {
             let d = s.terrain.sdf(p.x);
             let expected = if d <= 0.3 {
-                material_id::BASE
+                0
             } else if d <= 0.6 {
-                material_id::WEAK
+                1
             } else {
-                material_id::SLAB
+                2
             };
             assert_eq!(p.material, expected, "depth {d}");
             counts[p.material as usize] += 1;

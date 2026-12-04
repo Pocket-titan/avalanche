@@ -5,6 +5,12 @@ use sim_core::{CutSegment, GpuContext, Scene, SceneConfig, Solver};
 use sim_model::material_id;
 use sim_ref::{RefSolver, StepControls};
 
+/// Layer indices of the Classic scenario (base, weak layer, slab) used by these tools.
+const CLASSIC_WEAK: u32 = 1;
+const CLASSIC_SLAB: u32 = 2;
+/// Saw mask selecting the Classic weak layer.
+const WEAK_MASK: u32 = 1 << CLASSIC_WEAK;
+
 fn gpu() -> Option<GpuContext> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     match pollster::block_on(GpuContext::new(&instance, None)) {
@@ -66,7 +72,7 @@ fn gpu_matches_cpu_reference() {
     // Coarse grid keeps the CPU side fast. A weak weak layer makes failure widespread,
     // so the plastic + damage + granular paths are all exercised.
     let mut config = SceneConfig { dx: 0.25, ..Default::default() };
-    config.layers[material_id::WEAK as usize].material.p0 = 6.0e3;
+    config.layers.set_weak_strength(6.0e3);
     let scene = Scene::build(config);
     let mut gpu = Solver::new(&ctx.device, scene.clone());
     let mut cpu = RefSolver::new(&scene);
@@ -85,11 +91,11 @@ fn gpu_matches_cpu_reference() {
     let a = [x0, scene.terrain.height(x0) + 0.35];
     let x1 = x0 + 4.0 * (1.0 / (1.0 + scene.terrain.slope_tan.powi(2))).sqrt();
     let b = [x1, scene.terrain.height(x1) + 0.35];
-    let seg = CutSegment::new(a, b, 0.3, CutSegment::WEAK_ONLY);
+    let seg = CutSegment::new(a, b, 0.3, WEAK_MASK);
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     gpu.record_cut(&ctx.queue, &mut enc, &[seg]);
     ctx.queue.submit(Some(enc.finish()));
-    cpu.cut(a, b, 0.3, CutSegment::WEAK_ONLY);
+    cpu.cut(a, b, 0.3, WEAK_MASK);
 
     let plastic_steps = 300;
     run_both(&ctx, &mut gpu, &mut cpu, &mut t, plastic_steps, 64);
@@ -131,7 +137,7 @@ fn stats_count_layers() {
     let mut solver = Solver::new(&ctx.device, scene.clone());
     let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
     let count = |m| scene.particles.iter().filter(|p| p.material == m).count() as u32;
-    assert_eq!(s.slab_alive, count(material_id::SLAB));
-    assert_eq!(s.weak_alive, count(material_id::WEAK));
+    assert_eq!(s.slab_alive, count(CLASSIC_SLAB));
+    assert_eq!(s.weak_alive, count(CLASSIC_WEAK));
     assert_eq!((s.slab_moving, s.removed, s.weak_failed), (0, 0, 0));
 }

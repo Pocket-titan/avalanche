@@ -285,7 +285,38 @@ Follow-ups:
 - Powder is a visual effect only (no suspension-layer physics).
 - Progressive path-traced "cinematic replay" remains a stretch goal.
 
+### Snowpack editor + explainer (before Phase 5) ✅
+- `sim-model::snowpack`: `LayerKind` (fresh snow, wind slab, settled snow, ice crust, weak layer
+  / surface hoar, depth hoar, old base) with material presets, colours, roles and minimum
+  thickness (weak kinds ≥ 3 cells); `Snowpack` holds up to 8 layers (still `Copy`).
+- Roles (Bed / Weak / Slab) are derived from the layering and stored in the GPU material table
+  together with a packed colour, so the stats, the weak-only saw and the colours follow any
+  layering. The top layer is always drawn white.
+- Scenarios with **calibrated suggested weak-layer strengths** (3D, 42°, `--pst3 <kPa> 42 <id>`):
+
+  | scenario | strength | behaviour |
+  |---|---|---|
+  | Slab on a buried weak layer | 15 kPa | releases from ~2 m cut |
+  | Storm snow on a crust | 13 kPa | releases from ~2 m cut |
+  | Wind slab | 20 kPa | releases from ~4 m cut (15 kPa: spontaneous) |
+  | Deep instability (depth hoar) | 55 kPa | releases from ~4 m cut (40 kPa: spontaneous) |
+
+  Heavier slabs need stronger weak layers to be stable (strength vs load), as in reality.
+  2D values use the Classic 2D/3D ratio and are not separately calibrated.
+- Layer editor in the UI (kind, thickness, reorder, add/remove); thicknesses are clamped to
+  per-resolution minimums by the simulator.
+- Help dialog (`?`, opens on first visit): slab / weak layer / bed surface diagram, the three
+  ingredients, critical length and the Propagation Saw Test, layer kinds, how to use the app,
+  and the model's limitations.
+- Fixed-point scale raised to 4e5 (grid sums are normalised by the heaviest layer, now possibly
+  ice at 700 kg/m³); GPU still matches the CPU references.
+
+Ideas for later: per-layer temperature/age, wind loading as a trigger, a snow-profile view
+(hardness vs depth) like a field pit.
+
 ### Phase 5 — Real terrain & polish
+- [ ] Adjustable sun direction (azimuth / elevation sliders).
+- [ ] Explicit view rotation controls (buttons / snap to 90°) in addition to right-drag orbit.
 - [ ] Terrain picker: choose a slope on a map. DEM sources: swissALTI3D (Switzerland, open),
       Copernicus DEM / AWS Terrain Tiles (global).
 - [ ] Crop the selection into the diorama box; auto-place the snowpack by slope angle.

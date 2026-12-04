@@ -1,14 +1,16 @@
 //! 3D GPU MLS-MPM solver. Same structure and API as the 2D `Solver`.
 
 use sim_model::three::{Scene3, Terrain3};
-use sim_model::{Controls, GRAVITY, SnowMaterial, material_id};
+use sim_model::{Controls, GRAVITY, Role, SnowMaterial};
 
 use crate::readback::ReadbackRing;
 use crate::shader;
-use crate::solver::{GpuStats, MAX_SEGMENTS, MOVING_SPEED, bind, pipelines_for_module, storage, uniform};
+use crate::solver::{
+    GpuStats, MAX_SEGMENTS, MOVING_SPEED, bind, materials_for, pack_color, pipelines_for_module, storage, uniform,
+};
 use crate::timer::GpuTimer;
 
-const FP_SCALE: f32 = 1.0e5;
+const FP_SCALE: f32 = 4.0e5;
 const WORKGROUP: u32 = 64;
 /// Sparse-grid block edge in nodes; must match `BLOCK` in mpm3d.wgsl.
 const BLOCK: u32 = 4;
@@ -55,11 +57,12 @@ struct GpuMaterial3 {
     alpha0: f32,
     soften: f32,
     m_res: f32,
-    _pad: [f32; 2],
+    role: u32,
+    color: u32,
 }
 
-impl From<&SnowMaterial> for GpuMaterial3 {
-    fn from(m: &SnowMaterial) -> Self {
+impl GpuMaterial3 {
+    fn new(m: &SnowMaterial, role: Role, color: [u8; 3]) -> Self {
         let (mu, lambda) = m.lame();
         Self {
             mu,
@@ -72,7 +75,8 @@ impl From<&SnowMaterial> for GpuMaterial3 {
             alpha0: m.alpha0_3(),
             soften: m.softening_strain,
             m_res: m.residual_m3(),
-            _pad: [0.0; 2],
+            role: role as u32,
+            color: pack_color(color),
         }
     }
 }
@@ -162,8 +166,7 @@ struct CutParams3 {
 struct StatsParams {
     num_particles: u32,
     moving_speed: f32,
-    slab_material: u32,
-    weak_material: u32,
+    _pad: [u32; 2],
 }
 
 const _: () = assert!(size_of::<GpuParticle3>() == 160);
@@ -245,7 +248,7 @@ impl Solver3 {
             bytemuck::cast_slice(if particles_init.is_empty() { &placeholder } else { &particles_init });
         let particles = init("particles3", particle_bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let snapshot = init("particles3 snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
-        let mats: Vec<GpuMaterial3> = scene.config.layers.iter().map(|l| GpuMaterial3::from(&l.material)).collect();
+        let mats = materials_for(&scene.config.layers, GpuMaterial3::new);
         let materials = init("materials3", bytemuck::cast_slice(&mats), U::STORAGE);
 
         let params = SimParams3 {
@@ -293,12 +296,7 @@ impl Solver3 {
         );
         let cut_group = bind(device, &cut_layout, &[&cut_params, &particles, &segments]);
 
-        let stats_params = StatsParams {
-            num_particles,
-            moving_speed: MOVING_SPEED,
-            slab_material: material_id::SLAB,
-            weak_material: material_id::WEAK,
-        };
+        let stats_params = StatsParams { num_particles, moving_speed: MOVING_SPEED, _pad: [0; 2] };
         let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM);
         let stats_buffer = empty("stats3", size_of::<GpuStats>() as u64, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let module = shader::module3(device, "stats3d.wgsl", include_str!("../shaders/stats3d.wgsl"));

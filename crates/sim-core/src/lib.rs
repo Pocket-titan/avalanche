@@ -61,20 +61,13 @@ pub struct Brush {
     pub depth: f32,
     /// 3D: extra depth per second while held (m/s): hold to cut deeper.
     pub depth_growth: f32,
-    /// Which materials the saw removes (see `CutSegment::ALL` / `WEAK_ONLY`).
-    pub material_mask: u32,
+    /// Saw only the weak layer(s), like a Propagation Saw Test, instead of everything.
+    pub weak_only: bool,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self {
-            radius: 0.12,
-            growth: 0.4,
-            max_radius: 0.8,
-            depth: 0.3,
-            depth_growth: 1.0,
-            material_mask: CutSegment::ALL,
-        }
+        Self { radius: 0.12, growth: 0.4, max_radius: 0.8, depth: 0.3, depth_growth: 1.0, weak_only: false }
     }
 }
 
@@ -386,7 +379,7 @@ impl Simulator {
     }
 
     fn current_depth(&self) -> f32 {
-        if self.brush.material_mask == CutSegment::WEAK_ONLY {
+        if self.brush.weak_only {
             return f32::INFINITY;
         }
         (self.brush.depth + self.brush.depth_growth * self.held()).min(self.config3.total_thickness() + 0.1)
@@ -412,7 +405,12 @@ impl Simulator {
         if !self.settled {
             return;
         }
-        let (radius, depth, mask) = (self.current_radius(), self.current_depth(), self.brush.material_mask);
+        let layers = match self.world {
+            World::Two { .. } => self.config2.layers,
+            World::Three { .. } => self.config3.layers,
+        };
+        let mask = if self.brush.weak_only { layers.weak_mask() } else { layers.all_mask() };
+        let (radius, depth) = (self.current_radius(), self.current_depth());
         match &mut self.world {
             World::Two { pending, .. } => {
                 if pending.len() < solver::MAX_SEGMENTS {

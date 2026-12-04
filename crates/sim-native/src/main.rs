@@ -17,6 +17,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+/// Layer indices of the Classic scenario (base, weak layer, slab) used by these tools.
+const CLASSIC_WEAK: u32 = 1;
+const CLASSIC_SLAB: u32 = 2;
+/// Saw mask selecting the Classic weak layer.
+const WEAK_MASK: u32 = 1 << CLASSIC_WEAK;
+
 struct App {
     instance: wgpu::Instance,
     dim: Dim,
@@ -212,7 +218,7 @@ fn pst(weak_p0_kpa: f32, slope_deg: f32) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
     let mut config = SceneConfig { slope_deg, ..Default::default() };
-    config.layers[material_id::WEAK as usize].material.p0 = weak_p0_kpa * 1e3;
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
     let mut solver = Solver::new(&ctx.device, Scene::build(config));
     let terrain = solver.scene.terrain;
     let weak_mid = config.layers[0].thickness + 0.5 * config.layers[1].thickness;
@@ -241,7 +247,7 @@ fn pst(weak_p0_kpa: f32, slope_deg: f32) {
         solver.reset(&mut enc);
         ctx.queue.submit(Some(enc.finish()));
         let radius = 0.5 * config.layers[1].thickness + 0.05;
-        let seg = CutSegment::new(on_weak(x_start), on_weak(x_start + len * cos), radius, CutSegment::WEAK_ONLY);
+        let seg = CutSegment::new(on_weak(x_start), on_weak(x_start + len * cos), radius, WEAK_MASK);
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         if len > 0.0 {
             solver.record_cut(&ctx.queue, &mut enc, &[seg]);
@@ -266,7 +272,7 @@ fn diag(weak_p0_kpa: f32) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
     let mut config = SceneConfig::default();
-    config.layers[material_id::WEAK as usize].material.p0 = weak_p0_kpa * 1e3;
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
     let mut solver = Solver::new(&ctx.device, Scene::build(config));
     let mut t = 0.0;
     advance(&ctx, &mut solver, &mut t, config.settle_time);
@@ -312,7 +318,7 @@ fn profile(weak_p0_kpa: f32, seconds: f32) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
     let mut config = SceneConfig::default();
-    config.layers[material_id::WEAK as usize].material.p0 = weak_p0_kpa * 1e3;
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
     let mut solver = Solver::new(&ctx.device, Scene::build(config));
     let terrain = solver.scene.terrain;
     let mut t = 0.0;
@@ -324,14 +330,14 @@ fn profile(weak_p0_kpa: f32, seconds: f32) {
     };
     let x0 = 0.35 * terrain.x_toe;
     let cos = 1.0 / (1.0 + terrain.slope_tan * terrain.slope_tan).sqrt();
-    let seg = CutSegment::new(on_weak(x0), on_weak(x0 + 4.0 * cos), 0.2, CutSegment::WEAK_ONLY);
+    let seg = CutSegment::new(on_weak(x0), on_weak(x0 + 4.0 * cos), 0.2, WEAK_MASK);
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     solver.record_cut(&ctx.queue, &mut enc, &[seg]);
     ctx.queue.submit(Some(enc.finish()));
     println!("cut at x = {x0:.1}..{:.1} m, weak p0 = {weak_p0_kpa} kPa", x0 + 4.0 * cos);
     let initial = solver.read_particles(&ctx.device, &ctx.queue);
     let initial_n: Vec<usize> = (0..13)
-        .map(|b| initial.iter().filter(|p| p.material == material_id::SLAB && (p.x[0] / 5.0) as usize == b).count())
+        .map(|b| initial.iter().filter(|p| p.material == CLASSIC_SLAB && (p.x[0] / 5.0) as usize == b).count())
         .collect();
     println!("initial slab particles per 5 m bin: {initial_n:?}");
     for step in 1..=3 {
@@ -375,13 +381,15 @@ fn profile(weak_p0_kpa: f32, seconds: f32) {
 
 /// Headless 3D saw test: remove a full-width weak-layer band of length L (down the fall line)
 /// and report how much of the slab releases.
-fn pst3(weak_p0_kpa: f32, slope_deg: f32) {
+fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     use sim_core::CutSegment3;
     use sim_model::three::{Scene3, Scene3Config};
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
     let mut config = Scene3Config { slope_deg, ..Default::default() };
-    config.layers[material_id::WEAK as usize].material.p0 = weak_p0_kpa * 1e3;
+    let sc = sim_model::Scenario::from_u8(scenario).expect("scenario id 0..3");
+    config.layers = sc.snowpack(0.75, weak_p0_kpa * 1e3);
+    let weak_mask = config.layers.weak_mask();
     let mut solver = Solver3::new(&ctx.device, Scene3::build(config));
     let terrain = solver.scene.terrain;
     let dt = solver.scene.dt;
@@ -404,8 +412,10 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32) {
     solver.save_snapshot(&mut enc);
     ctx.queue.submit(Some(enc.finish()));
     println!(
-        "3D: slope {slope_deg}°, weak p0 = {weak_p0_kpa} kPa, {} particles, dx {} m",
-        solver.num_particles, config.dx
+        "3D: {}, slope {slope_deg}°, weak p0 = {weak_p0_kpa} kPa, {} particles, dx {} m",
+        sc.name(),
+        solver.num_particles,
+        config.dx
     );
     println!("{:>8} {:>10} {:>12} {:>12} {:>10}", "cut (m)", "removed", "weak failed", "slab moving", "max v");
     let x0 = 0.4 * terrain.x_toe;
@@ -417,7 +427,7 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32) {
         if len > 0.0 {
             let g = |z: f32| [x0, terrain.height(x0, z), z];
             // A segment across the slope with lateral radius L/2 removes a band ≈ L long.
-            let seg = CutSegment3::new(g(0.0), g(d), 0.5 * len, f32::INFINITY, CutSegment::WEAK_ONLY);
+            let seg = CutSegment3::new(g(0.0), g(d), 0.5 * len, f32::INFINITY, weak_mask);
             let mut enc = ctx.device.create_command_encoder(&Default::default());
             solver.record_cut(&ctx.queue, &mut enc, &[seg]);
             ctx.queue.submit(Some(enc.finish()));
@@ -427,14 +437,14 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32) {
         let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
         if std::env::var("PST3_PROBE").is_ok() && len == 2.0 {
             let parts = solver.read_particles(&ctx.device, &ctx.queue);
-            let weak: Vec<_> = parts.iter().filter(|p| p.material == material_id::WEAK).collect();
+            let weak: Vec<_> = parts.iter().filter(|p| p.material == CLASSIC_WEAK).collect();
             let full = weak.iter().filter(|p| p.damage >= 1.0).count();
             let half = weak.iter().filter(|p| p.damage >= 0.5).count();
             println!("  probe: weak {} particles, D>=0.5: {half}, D>=1: {full}", weak.len());
             for b in 0..6 {
                 let (lo, hi) = (b as f32 * 5.0, b as f32 * 5.0 + 5.0);
                 let sl: Vec<_> =
-                    parts.iter().filter(|p| p.material == material_id::SLAB && p.x[0] >= lo && p.x[0] < hi).collect();
+                    parts.iter().filter(|p| p.material == CLASSIC_SLAB && p.x[0] >= lo && p.x[0] < hi).collect();
                 let wk: Vec<_> = weak.iter().filter(|p| p.x[0] >= lo && p.x[0] < hi).collect();
                 let mv = |v: &[f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
                 let sv = sl.iter().map(|p| mv(&p.v)).sum::<f32>() / sl.len().max(1) as f32;
@@ -506,7 +516,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--pst3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
-        return pst3(num(1, 12.0), num(2, 38.0));
+        return pst3(num(1, 15.0), num(2, 42.0), num(3, 0.0) as u8);
     }
     if args.iter().any(|a| a == "--bench3") {
         return bench3();

@@ -1,14 +1,14 @@
 //! GPU MLS-MPM solver: buffers, pipelines, the substep loop, cuts and statistics.
 
-use sim_model::{Controls, GRAVITY, Scene, SnowMaterial, Terrain, material_id};
+use sim_model::{Controls, GRAVITY, Role, Scene, SnowMaterial, Snowpack, Terrain};
 
 use crate::readback::ReadbackRing;
 use crate::shader;
 use crate::timer::GpuTimer;
 
 /// Fixed-point scale for grid sums, in units of the reference particle mass.
-/// A node collects ~4 particle masses, so |v| may reach ~5000 m/s before i32 overflow.
-const FP_SCALE: f32 = 1.0e5;
+/// A node collects up to ~8 particle masses (3D), so |v| may reach ~600 m/s before i32 overflow.
+const FP_SCALE: f32 = 4.0e5;
 const WORKGROUP: u32 = 64;
 /// Sparse-grid block edge in nodes; must match `BLOCK` in mpm.wgsl.
 const BLOCK: u32 = 8;
@@ -49,11 +49,18 @@ pub struct GpuMaterial {
     pub alpha0: f32,
     pub soften: f32,
     pub m_res: f32,
-    pub _pad: [f32; 2],
+    pub role: u32,
+    /// Packed RGBA8 display colour.
+    pub color: u32,
 }
 
-impl From<&SnowMaterial> for GpuMaterial {
-    fn from(m: &SnowMaterial) -> Self {
+/// Pack an sRGB colour as RGBA8 (matches WGSL `unpack4x8unorm`).
+pub fn pack_color(c: [u8; 3]) -> u32 {
+    c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16 | 255 << 24
+}
+
+impl GpuMaterial {
+    fn new(m: &SnowMaterial, role: Role, color: [u8; 3]) -> Self {
         let (mu, lambda) = m.lame();
         Self {
             mu,
@@ -66,7 +73,8 @@ impl From<&SnowMaterial> for GpuMaterial {
             alpha0: m.alpha0(),
             soften: m.softening_strain,
             m_res: m.residual_m(),
-            _pad: [0.0; 2],
+            role: role as u32,
+            color: pack_color(color),
         }
     }
 }
@@ -119,9 +127,6 @@ pub struct CutSegment {
 }
 
 impl CutSegment {
-    pub const ALL: u32 = (1 << material_id::COUNT) - 1;
-    pub const WEAK_ONLY: u32 = 1 << material_id::WEAK;
-
     pub fn new(a: [f32; 2], b: [f32; 2], radius: f32, material_mask: u32) -> Self {
         Self { a, b, radius, material_mask, _pad: [0.0; 2] }
     }
@@ -140,8 +145,7 @@ struct CutParams {
 struct StatsParams {
     num_particles: u32,
     moving_speed: f32,
-    slab_material: u32,
-    weak_material: u32,
+    _pad: [u32; 2],
 }
 
 /// Must match `Stats` in stats.wgsl (32 bytes).
@@ -176,6 +180,12 @@ const _: () = assert!(size_of::<GpuMaterial>() == 48);
 const _: () = assert!(size_of::<SimParams>() == 80);
 const _: () = assert!(size_of::<CutSegment>() == 32);
 const _: () = assert!(size_of::<GpuStats>() == 32);
+
+/// One GPU material per layer, with its role and display colour.
+pub(crate) fn materials_for<M>(layers: &Snowpack, make: impl Fn(&SnowMaterial, Role, [u8; 3]) -> M) -> Vec<M> {
+    let (roles, colors) = (layers.roles(), layers.colors());
+    layers.iter().zip(roles).zip(colors).map(|((l, r), c)| make(&l.material, r, c)).collect()
+}
 
 pub fn initial_particles(scene: &Scene) -> Vec<GpuParticle> {
     scene
@@ -318,7 +328,7 @@ impl Solver {
             bytemuck::cast_slice(if particles_init.is_empty() { &placeholder } else { &particles_init });
         let particles = init("particles", particle_bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let snapshot = init("particles snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
-        let mats: Vec<GpuMaterial> = scene.config.layers.iter().map(|l| GpuMaterial::from(&l.material)).collect();
+        let mats = materials_for(&scene.config.layers, GpuMaterial::new);
         let materials = init("materials", bytemuck::cast_slice(&mats), U::STORAGE);
 
         let params = SimParams {
@@ -366,12 +376,7 @@ impl Solver {
         );
         let cut_group = bind(device, &cut_layout, &[&cut_params, &particles, &segments]);
 
-        let stats_params = StatsParams {
-            num_particles,
-            moving_speed: MOVING_SPEED,
-            slab_material: material_id::SLAB,
-            weak_material: material_id::WEAK,
-        };
+        let stats_params = StatsParams { num_particles, moving_speed: MOVING_SPEED, _pad: [0; 2] };
         let stats_params = init("stats params", bytemuck::bytes_of(&stats_params), U::UNIFORM);
         let stats_buffer = empty("stats", size_of::<GpuStats>() as u64, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let (stats_layout, mut stats) = compute_pipelines(

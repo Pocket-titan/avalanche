@@ -2,8 +2,8 @@
 //! Browser bindings. Keeps the JS↔Rust surface small and coarse-grained:
 //! one `frame()` call per animation frame, plus occasional parameter/interaction calls.
 
-use sim_core::{ColorMode, CutSegment, Dim};
-use sim_model::material_id;
+use sim_core::{ColorMode, Dim};
+use sim_model::{LayerKind, MAX_LAYERS, Scenario, Snowpack};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -113,24 +113,97 @@ impl Simulator {
     #[wasm_bindgen(js_name = setWeakStrength)]
     pub fn set_weak_strength(&mut self, kpa: f32) {
         let p0 = kpa.clamp(1.0, 100.0) * 1e3;
-        let w = material_id::WEAK as usize;
-        self.edit(|c| c.layers[w].material.p0 = p0, |c| c.layers[w].material.p0 = p0);
+        self.edit(|c| c.layers.set_weak_strength(p0), |c| c.layers.set_weak_strength(p0));
     }
 
-    /// Slab thickness in metres (both). Rebuilds the active scene.
-    #[wasm_bindgen(js_name = setSlabThickness)]
-    pub fn set_slab_thickness(&mut self, m: f32) {
-        let m = m.clamp(0.2, 3.0);
-        let s = material_id::SLAB as usize;
-        self.edit(|c| c.layers[s].thickness = m, |c| c.layers[s].thickness = m);
+    // ---- snowpack editing (active dimension) ----
+
+    /// Load a scenario preset (see `scenarioName`) with its suggested weak-layer strength
+    /// (read it back with `weakStrength`).
+    #[wasm_bindgen(js_name = setScenario)]
+    pub fn set_scenario(&mut self, id: u8) {
+        let Some(sc) = Scenario::from_u8(id) else { return };
+        let dx = self.active_dx_and_strength().0;
+        let p0 = sc.suggested_strength(self.inner.dim() == Dim::Three);
+        // Weak layers need ≥ 3 cells: 0.3 m at the 2D default, 0.75 m at the 3D default.
+        let mut pack = sc.snowpack(LayerKind::WeakLayer.min_cells() * dx, p0);
+        pack.enforce_min_thickness(dx);
+        self.set_active_layers(pack);
+    }
+
+    /// Replace the active snowpack. `kinds` and `thickness` are bottom to top; thicknesses are
+    /// raised to each kind's minimum for the current resolution.
+    #[wasm_bindgen(js_name = setLayers)]
+    pub fn set_layers(&mut self, kinds: Vec<u8>, thickness: Vec<f32>) {
+        let (dx, p0) = self.active_dx_and_strength();
+        let layers: Vec<(LayerKind, f32)> = kinds
+            .iter()
+            .zip(&thickness)
+            .filter_map(|(&k, &t)| LayerKind::from_u8(k).map(|k| (k, t.clamp(0.0, 5.0))))
+            .collect();
+        if layers.is_empty() {
+            return;
+        }
+        let mut pack = Snowpack::new(&layers);
+        pack.set_weak_strength(p0);
+        pack.enforce_min_thickness(dx);
+        self.set_active_layers(pack);
+    }
+
+    /// Strength of the active snowpack's weak layer (kPa), or NaN if it has none.
+    #[wasm_bindgen(js_name = weakStrength)]
+    pub fn weak_strength(&self) -> f32 {
+        self.active_layers().weak_strength().map_or(f32::NAN, |p| p / 1e3)
+    }
+
+    /// Active snowpack layer kinds, bottom to top.
+    #[wasm_bindgen(js_name = layerKinds)]
+    pub fn layer_kinds(&self) -> Vec<u8> {
+        self.active_layers().kinds().iter().map(|k| *k as u8).collect()
+    }
+
+    /// Active snowpack layer thicknesses (m), bottom to top.
+    #[wasm_bindgen(js_name = layerThickness)]
+    pub fn layer_thickness(&self) -> Vec<f32> {
+        self.active_layers().iter().map(|l| l.thickness).collect()
+    }
+
+    /// Display colours of the active layers (CSS hex), bottom to top; the top one is white.
+    #[wasm_bindgen(js_name = layerColors)]
+    pub fn layer_colors(&self) -> Vec<String> {
+        self.active_layers().colors().iter().map(|c| hex(*c)).collect()
+    }
+
+    /// Minimum thickness (m) of a layer kind at the current resolution.
+    #[wasm_bindgen(js_name = minThickness)]
+    pub fn min_thickness(&self, kind: u8) -> f32 {
+        LayerKind::from_u8(kind).map_or(0.0, |k| k.min_cells() * self.active_dx_and_strength().0)
+    }
+
+    #[wasm_bindgen(js_name = maxLayers)]
+    pub fn max_layers(&self) -> u32 {
+        MAX_LAYERS as u32
     }
 
     /// Grid cell size in metres for the active dimension. Rebuilds.
     #[wasm_bindgen(js_name = setCellSize)]
     pub fn set_cell_size(&mut self, dx: f32) {
+        // Layers keep their minimum thickness in cells (weak layers ≥ 3) at the new resolution.
         match self.inner.dim() {
-            Dim::Two => self.edit(|c| c.dx = dx.clamp(0.03, 0.5), |_| {}),
-            Dim::Three => self.edit(|_| {}, |c| c.dx = dx.clamp(0.15, 0.6)),
+            Dim::Two => self.edit(
+                |c| {
+                    c.dx = dx.clamp(0.03, 0.5);
+                    c.layers.enforce_min_thickness(c.dx);
+                },
+                |_| {},
+            ),
+            Dim::Three => self.edit(
+                |_| {},
+                |c| {
+                    c.dx = dx.clamp(0.15, 0.6);
+                    c.layers.enforce_min_thickness(c.dx);
+                },
+            ),
         }
     }
 
@@ -153,7 +226,7 @@ impl Simulator {
     /// Saw only the weak layer (like a Propagation Saw Test) instead of everything.
     #[wasm_bindgen(js_name = setWeakLayerOnly)]
     pub fn set_weak_layer_only(&mut self, on: bool) {
-        self.inner.brush.material_mask = if on { CutSegment::WEAK_ONLY } else { CutSegment::ALL };
+        self.inner.brush.weak_only = on;
     }
 
     /// Base brush radius in metres.
@@ -230,7 +303,65 @@ impl Simulator {
     }
 }
 
+/// Static information about layer kinds and scenarios (for building the UI).
+#[wasm_bindgen(js_name = layerKindList)]
+pub fn layer_kind_list() -> Vec<u8> {
+    LayerKind::ALL.iter().map(|k| *k as u8).collect()
+}
+
+#[wasm_bindgen(js_name = layerKindName)]
+pub fn layer_kind_name(kind: u8) -> String {
+    LayerKind::from_u8(kind).map_or_else(String::new, |k| k.name().to_string())
+}
+
+#[wasm_bindgen(js_name = layerKindColor)]
+pub fn layer_kind_color(kind: u8) -> String {
+    LayerKind::from_u8(kind).map_or_else(String::new, |k| hex(k.color()))
+}
+
+#[wasm_bindgen(js_name = layerKindIsWeak)]
+pub fn layer_kind_is_weak(kind: u8) -> bool {
+    LayerKind::from_u8(kind).is_some_and(|k| k.is_weak())
+}
+
+#[wasm_bindgen(js_name = scenarioName)]
+pub fn scenario_name(id: u8) -> String {
+    Scenario::from_u8(id).map_or_else(String::new, |s| s.name().to_string())
+}
+
+#[wasm_bindgen(js_name = scenarioCount)]
+pub fn scenario_count() -> u8 {
+    Scenario::ALL.len() as u8
+}
+
+fn hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
 impl Simulator {
+    fn active_layers(&self) -> Snowpack {
+        match self.inner.dim() {
+            Dim::Two => self.inner.config().layers,
+            Dim::Three => self.inner.config3().layers,
+        }
+    }
+
+    fn set_active_layers(&mut self, layers: Snowpack) {
+        match self.inner.dim() {
+            Dim::Two => self.edit(|c| c.layers = layers, |_| {}),
+            Dim::Three => self.edit(|_| {}, |c| c.layers = layers),
+        }
+    }
+
+    /// Cell size of the active dimension and the current weak-layer strength (Pa).
+    fn active_dx_and_strength(&self) -> (f32, f32) {
+        let (dx, layers) = match self.inner.dim() {
+            Dim::Two => (self.inner.config().dx, self.inner.config().layers),
+            Dim::Three => (self.inner.config3().dx, self.inner.config3().layers),
+        };
+        (dx, layers.weak_strength().unwrap_or(12.0e3))
+    }
+
     /// Apply an edit to both configurations; the active world rebuilds if its config changed.
     fn edit(&mut self, two: impl FnOnce(&mut sim_core::SceneConfig), three: impl FnOnce(&mut sim_core::Scene3Config)) {
         let mut c2 = self.inner.config();

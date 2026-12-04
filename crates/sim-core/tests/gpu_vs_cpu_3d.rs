@@ -1,11 +1,17 @@
 //! The 3D GPU solver must match the f64 3D CPU reference.
 //! Skips (passes with a note) when no GPU adapter is available.
 
-use sim_core::{CutSegment, CutSegment3, GpuContext, Solver3};
+use sim_core::{CutSegment3, GpuContext, Solver3};
 use sim_model::material_id;
 use sim_model::three::{Scene3, Scene3Config};
 use sim_ref::StepControls;
 use sim_ref::three::RefSolver3;
+
+/// Layer indices of the Classic scenario (base, weak layer, slab) used by these tools.
+const CLASSIC_WEAK: u32 = 1;
+const CLASSIC_SLAB: u32 = 2;
+/// Saw mask selecting the Classic weak layer.
+const WEAK_MASK: u32 = 1 << CLASSIC_WEAK;
 
 fn gpu() -> Option<GpuContext> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -24,7 +30,7 @@ fn small_scene(weak_p0: f32) -> Scene3 {
         settle_time: 0.3, // short, to keep the CPU reference fast
         ..Default::default()
     };
-    config.layers[material_id::WEAK as usize].material.p0 = weak_p0;
+    config.layers.set_weak_strength(weak_p0);
     Scene3::build(config)
 }
 
@@ -86,7 +92,7 @@ fn gpu3_matches_cpu3_reference() {
     let tr = scene.terrain;
     let x0 = 3.0;
     let ground = |x: f32, z: f32| [x, tr.height(x, z), z];
-    let seg = CutSegment3::new(ground(x0, 0.0), ground(x0, 3.0), 0.6, f32::INFINITY, CutSegment::WEAK_ONLY);
+    let seg = CutSegment3::new(ground(x0, 0.0), ground(x0, 3.0), 0.6, f32::INFINITY, WEAK_MASK);
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     gpu.record_cut(&ctx.queue, &mut enc, &[seg]);
     ctx.queue.submit(Some(enc.finish()));
@@ -137,5 +143,5 @@ fn stats3_count_layers() {
     let mut solver = Solver3::new(&ctx.device, scene.clone());
     let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
     let count = |m| scene.particles.iter().filter(|p| p.material == m).count() as u32;
-    assert_eq!((s.slab_alive, s.weak_alive), (count(material_id::SLAB), count(material_id::WEAK)));
+    assert_eq!((s.slab_alive, s.weak_alive), (count(CLASSIC_SLAB), count(CLASSIC_WEAK)));
 }

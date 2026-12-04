@@ -27,6 +27,7 @@
         <dt>Particles</dt><dd id="particles">–</dd>
         <dt>Grid</dt><dd id="grid">–</dd>
         <dt>Cut depth</dt><dd id="cut-depth">–</dd>
+        <dt>Sim speed</dt><dd id="sim-speed">–</dd>
         <dt>Substeps</dt><dd id="substeps">–</dd>
         <dt>Sim time</dt><dd id="sim-time">–</dd>
         <dt>Slab moving</dt><dd id="slab-moving">–</dd>
@@ -112,6 +113,15 @@
           <option value="3">Layers</option>
           <option value="1">Speed</option>
           <option value="2">Damage / compaction</option>
+        </select>
+      </label>
+      <label>
+        <span class="row">Render quality <output id="render-scale-value"></output></span>
+        <select id="render-quality">
+          <option value="auto" selected>Auto (adapts to GPU)</option>
+          <option value="1.5">High</option>
+          <option value="1">Medium</option>
+          <option value="0.75">Low</option>
         </select>
       </label>
       <label>

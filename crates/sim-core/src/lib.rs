@@ -151,6 +151,10 @@ pub struct FrameStats {
     /// Current cut depth (3D, m).
     pub brush_depth: f32,
     pub dim: Dim,
+    /// Simulation at rest (sleeping) until something happens.
+    pub asleep: bool,
+    /// Simulated time per real time over the last frame (1 = real time, 0 = paused/asleep).
+    pub realtime: f32,
 }
 
 /// What the frame loop needs from a solver, independent of dimension.
@@ -288,7 +292,22 @@ pub struct Simulator {
     pub tool: Tool,
     skier: Option<Skier>,
     pending_explosions: Vec<[f32; 3]>,
+    /// Snowpack at rest: no simulation until something happens (cut, trigger, reset, rebuild).
+    asleep: bool,
+    /// How long the snowpack has been quiet (s).
+    quiet_time: f32,
+    /// Stats seen at the last quiet check, to detect slow changes (a creeping crack).
+    quiet_ref: (u32, u32, u32),
+    /// Something visible changed (camera, colours, sun, size...): redraw even while asleep.
+    render_dirty: bool,
+    /// Simulated seconds per real second over the last frame (1 = real time).
+    realtime_factor: f32,
 }
+
+/// Below this speed everywhere (m/s) the snowpack counts as quiet.
+const QUIET_SPEED: f32 = 0.01;
+/// Quiet for this long (s) before the simulation goes to sleep.
+const QUIET_TIME: f32 = 1.0;
 
 impl Simulator {
     pub async fn new(
@@ -329,6 +348,11 @@ impl Simulator {
             tool: Tool::default(),
             skier: None,
             pending_explosions: Vec::new(),
+            asleep: false,
+            quiet_time: 0.0,
+            quiet_ref: (0, 0, 0),
+            render_dirty: true,
+            realtime_factor: 1.0,
         })
     }
 
@@ -380,6 +404,7 @@ impl Simulator {
         self.ms_per_substep = 0.0;
         self.skier = None;
         self.pending_explosions.clear();
+        self.wake();
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -494,6 +519,45 @@ impl Simulator {
         }
     }
 
+    /// Resume simulating (after a cut, trigger, reset or rebuild).
+    fn wake(&mut self) {
+        self.asleep = false;
+        self.quiet_time = 0.0;
+        self.render_dirty = true;
+    }
+
+    /// Mark the view as changed so it is redrawn even while the simulation sleeps.
+    fn redraw(&mut self) {
+        self.render_dirty = true;
+    }
+
+    pub fn asleep(&self) -> bool {
+        self.asleep
+    }
+
+    /// Go to sleep once the settled snowpack has been quiet for a while and nothing is pending.
+    fn update_sleep(&mut self, dt: f32) {
+        let busy = !self.settled
+            || self.paused
+            || self.pointer.is_some()
+            || self.skier.is_some()
+            || !self.pending_explosions.is_empty()
+            || self.pending_reset;
+        let Some(s) = self.world.solver().stats() else { return };
+        let r = (s.weak_failed, s.slab_moving, s.removed);
+        if busy || s.max_speed() > QUIET_SPEED || r != self.quiet_ref {
+            self.quiet_ref = r;
+            self.quiet_time = 0.0;
+            self.asleep = false;
+        } else {
+            self.quiet_time += dt;
+            if self.quiet_time > QUIET_TIME && !self.asleep {
+                self.asleep = true;
+                log::info!("snowpack at rest: simulation sleeping");
+            }
+        }
+    }
+
     /// The active tool, falling back to the saw in 2D (other tools are 3D only).
     fn active_tool(&self) -> Tool {
         if self.dim() == Dim::Two { Tool::Saw } else { self.tool }
@@ -501,6 +565,7 @@ impl Simulator {
 
     /// Pointer pressed at a pixel position (device pixels, origin top-left).
     pub fn pointer_down(&mut self, px: [f32; 2]) {
+        self.wake();
         let hit = self.pick(px);
         self.pointer = Some(PointerState { last: hit, held: 0.0 });
         let Some(h) = hit else { return };
@@ -559,6 +624,7 @@ impl Simulator {
 
     /// Rotate the 3D camera (radians). No-op in 2D.
     pub fn orbit(&mut self, d_yaw: f32, d_pitch: f32) {
+        self.redraw();
         if let World::Three { camera, .. } = &mut self.world {
             camera.orbit(d_yaw, d_pitch);
         }
@@ -566,6 +632,7 @@ impl Simulator {
 
     /// Rotate the 3D view by quarter turns (snapped to isometric angles). No-op in 2D.
     pub fn rotate_view(&mut self, quarter_turns: i32) {
+        self.redraw();
         if let World::Three { camera, .. } = &mut self.world {
             camera.rotate_quarter(quarter_turns);
         }
@@ -573,6 +640,7 @@ impl Simulator {
 
     /// Reset the 3D camera to the default isometric view. No-op in 2D.
     pub fn reset_view(&mut self) {
+        self.redraw();
         if let World::Three { camera, solver, .. } = &mut self.world {
             *camera = Camera3::fit(solver.scene.config.domain);
         }
@@ -581,6 +649,7 @@ impl Simulator {
     /// Sun direction for the 3D view: azimuth (0 = from downslope, 90 = from the side) and
     /// elevation above the horizon, in degrees. Kept across rebuilds.
     pub fn set_sun(&mut self, azimuth_deg: f32, elevation_deg: f32) {
+        self.redraw();
         self.sun = (azimuth_deg, elevation_deg);
         if let World::Three { renderer, .. } = &mut self.world {
             renderer.sun_azimuth = azimuth_deg;
@@ -590,6 +659,7 @@ impl Simulator {
 
     /// Zoom the 3D camera (factor < 1 zooms in). No-op in 2D.
     pub fn zoom(&mut self, factor: f32) {
+        self.redraw();
         if let World::Three { camera, .. } = &mut self.world {
             camera.zoom(factor);
         }
@@ -605,10 +675,12 @@ impl Simulator {
 
     pub fn reset(&mut self) {
         self.pending_reset = true;
+        self.wake();
     }
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.wake();
     }
 
     pub fn paused(&self) -> bool {
@@ -616,6 +688,7 @@ impl Simulator {
     }
 
     pub fn set_color_mode(&mut self, mode: ColorMode) {
+        self.redraw();
         self.color_mode = mode;
         match &mut self.world {
             World::Two { renderer, .. } => renderer.color_mode = mode,
@@ -624,6 +697,7 @@ impl Simulator {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.redraw();
         self.presenter.resize(&self.ctx.device, width, height);
         if let World::Two { camera, .. } = &mut self.world {
             *camera = Camera::fit(self.config2.domain, width, height);
@@ -670,7 +744,8 @@ impl Simulator {
     /// Never crosses the end of the settling phase within one frame, so each frame
     /// runs with a single set of controls.
     fn plan_substeps(&mut self, dt: f32) -> u32 {
-        if self.paused {
+        if self.paused || self.asleep {
+            self.realtime_factor = 0.0;
             return 0;
         }
         // Clamp so a backgrounded tab doesn't produce a giant catch-up.
@@ -685,6 +760,8 @@ impl Simulator {
             n = n.min(to_settle as u32);
         }
         self.accumulator = if self.throttled { 0.0 } else { self.accumulator - n as f32 * step };
+        self.realtime_factor =
+            if dt > 0.0 { (n as f32 * step / (dt.min(1.0 / 30.0) * self.time_scale)).min(1.0) } else { 1.0 };
         n
     }
 
@@ -694,6 +771,18 @@ impl Simulator {
             t.begin_frame();
         }
         self.world.solver_mut().begin_frame();
+        self.update_sleep(dt);
+        // At rest and nothing visible changed: the canvas keeps the last image, the GPU idles.
+        let pending_cuts = match &self.world {
+            World::Two { pending, .. } => !pending.is_empty(),
+            World::Three { pending, .. } => !pending.is_empty(),
+        };
+        if self.asleep && !self.render_dirty && !pending_cuts {
+            self.realtime_factor = 0.0;
+            self.last_substeps = 0;
+            return;
+        }
+        self.render_dirty = false;
         let Some(frame) = self.presenter.acquire(&self.ctx.device) else {
             return;
         };
@@ -823,6 +912,8 @@ impl Simulator {
             brush_radius: self.current_radius(),
             brush_depth: self.current_depth(),
             dim: self.dim(),
+            asleep: self.asleep,
+            realtime: self.realtime_factor,
         }
     }
 

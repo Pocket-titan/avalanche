@@ -12,6 +12,8 @@ use crate::timer::GpuTimer;
 
 const FP_SCALE: f32 = 4.0e5;
 const WORKGROUP: u32 = 64;
+/// Workgroup size of the p2g/g2p particle kernels; must match PARTICLE_WG in mpm3d.wgsl.
+const PARTICLE_WG: u32 = 128;
 /// Sparse-grid block edge in nodes; must match `BLOCK` in mpm3d.wgsl.
 const BLOCK: u32 = 4;
 
@@ -238,6 +240,7 @@ pub struct Solver3 {
     p2g: wgpu::ComputePipeline,
     grid_update: wgpu::ComputePipeline,
     g2p: wgpu::ComputePipeline,
+    g2p2g: wgpu::ComputePipeline,
     /// Block grid dimensions (grid_update dispatch is blocks.x·blocks.y × blocks.z).
     blocks: [u32; 3],
 
@@ -307,10 +310,11 @@ impl Solver3 {
             "mpm3d.wgsl",
             &module,
             &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, true), storage(5, false)],
-            &["p2g", "grid_update", "g2p"],
+            &["p2g", "grid_update", "g2p", "g2p2g"],
         );
         let mpm_group =
             bind(device, &mpm_layout, &[&params_buffer, &particles, &grid_fixed, &grid_v, &materials, &block_flags]);
+        let g2p2g = mpm.pop().unwrap();
         let g2p = mpm.pop().unwrap();
         let grid_update = mpm.pop().unwrap();
         let p2g = mpm.pop().unwrap();
@@ -359,6 +363,7 @@ impl Solver3 {
             p2g,
             grid_update,
             g2p,
+            g2p2g,
             blocks,
             cut_params,
             segments,
@@ -390,13 +395,16 @@ impl Solver3 {
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mpm3d"), timestamp_writes });
         pass.set_bind_group(0, &self.mpm_group, &[]);
-        let pg = self.num_particles.div_ceil(WORKGROUP);
-        for _ in 0..substeps {
-            pass.set_pipeline(&self.p2g);
-            pass.dispatch_workgroups(pg, 1, 1);
+        let pg = self.num_particles.div_ceil(PARTICLE_WG);
+        // p2g, then per substep: grid_update + fused g2p2g (one particle read/write per substep);
+        // the last substep uses plain g2p so the grid ends the frame cleared (cuts and triggers
+        // between frames then can't leave stale mass on the grid).
+        pass.set_pipeline(&self.p2g);
+        pass.dispatch_workgroups(pg, 1, 1);
+        for step in 0..substeps {
             pass.set_pipeline(&self.grid_update);
             pass.dispatch_workgroups(self.blocks[0] * self.blocks[1], self.blocks[2], 1);
-            pass.set_pipeline(&self.g2p);
+            pass.set_pipeline(if step + 1 < substeps { &self.g2p2g } else { &self.g2p });
             pass.dispatch_workgroups(pg, 1, 1);
         }
     }
@@ -472,15 +480,17 @@ impl Solver3 {
         self.stats_readback.clear();
     }
 
-    /// Time each kernel separately over `n` dispatches (ms per dispatch: p2g, grid_update, g2p).
+    /// Time each kernel separately over `n` dispatches (ms per dispatch: p2g, grid_update, g2p, g2p2g).
     /// Native only. Clobbers the simulation state: rebuild the solver afterwards.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn profile_kernels(&self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> [f64; 3] {
-        let pg = self.num_particles.div_ceil(WORKGROUP);
+    pub fn profile_kernels(&self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> [f64; 4] {
+        let pg = self.num_particles.div_ceil(PARTICLE_WG);
         let blocks = [self.blocks[0] * self.blocks[1], self.blocks[2], 1];
-        let mut out = [0.0; 3];
+        let mut out = [0.0; 4];
         for (k, (pipeline, groups)) in
-            [(&self.p2g, [pg, 1, 1]), (&self.grid_update, blocks), (&self.g2p, [pg, 1, 1])].into_iter().enumerate()
+            [(&self.p2g, [pg, 1, 1]), (&self.grid_update, blocks), (&self.g2p, [pg, 1, 1]), (&self.g2p2g, [pg, 1, 1])]
+                .into_iter()
+                .enumerate()
         {
             let run = |count: u32| {
                 let mut enc = device.create_command_encoder(&Default::default());

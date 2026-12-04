@@ -53,6 +53,10 @@ pub struct Stats {
     pub brush_depth: f32,
     /// 2 or 3.
     pub dim: u32,
+    /// Simulation sleeping because the snowpack is at rest.
+    pub asleep: bool,
+    /// Simulated time per real time (1 = real time).
+    pub realtime: f32,
 }
 
 #[wasm_bindgen]
@@ -321,6 +325,8 @@ impl Simulator {
             brush_px: s.brush_radius * self.inner.pixels_per_metre(),
             brush_depth: s.brush_depth,
             dim: if s.dim == Dim::Two { 2 } else { 3 },
+            asleep: s.asleep,
+            realtime: s.realtime,
         }
     }
 

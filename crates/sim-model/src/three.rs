@@ -106,7 +106,7 @@ impl Default for Scene3Config {
             weak_variability: 0.3,
             variability_scale: 3.0,
             cfl: 0.45,
-            max_flow_speed: 25.0,
+            max_flow_speed: 12.0,
             settle_time: 2.0,
             settle_damping: 6.0,
         }

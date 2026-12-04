@@ -326,6 +326,29 @@ Follow-ups:
 Ideas for later: per-layer temperature/age, wind loading as a trigger, a snow-profile view
 (hardness vs depth) like a field pit.
 
+### Performance pass 2 ✅
+Measured in Chrome on M5 Pro (3D default, 387k particles): the avalanche went from ~30% of real
+time to **90–100% of real time at 120 fps**, ~12 ms GPU per frame at 1.5× render scale.
+- **Sleep at rest**: once settled and quiet for 1 s (no motion, no change in failure stats, no
+  pending action) the simulation stops and frames are skipped unless the view changes. Idle GPU
+  cost ≈ 0. Wakes on any cut/trigger/reset/rebuild/pause.
+- Time step budgets 12 m/s flow instead of 25 (diorama flows peak ~5 m/s): dt 1.91 → 2.45 ms;
+  calibrations re-checked.
+- **Fused G2P→P2G kernel** (`g2p2g`): one particle read/write per substep; sequence per frame is
+  p2g, (grid_update, g2p2g)×(n−1), grid_update, g2p so the grid ends each frame cleared.
+  1.01 → 0.69 ms/substep natively; GPU still matches the CPU reference.
+- Particle workgroup 128 (64/128/256 within 1.5%).
+- Rendering: bilateral blur ≤ 9 taps/direction, powder from every 8th particle,
+  **dynamic render resolution** (Auto/High/Medium/Low; Auto keeps GPU ≤ ~14 ms).
+- "Sim speed" in the stats panel (% of real time, or "at rest").
+- Native solver-only cost per 60 Hz frame (`--bench3`): dx 0.35 → 1.2 ms, dx 0.25 → 4.7 ms
+  (was 39.9 ms before the first perf pass), dx 0.20 → 12.5 ms.
+- Next levers if needed: half-resolution screen-space passes, sorted particles + shared-memory
+  scatter, shadow-map caching while only part of the scene moves.
+
+Triggers added: skier (drawn track, 6 m/s, person-sized load) and explosive (crater + radial
+kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (buttons, Q/E).
+
 ### Phase 5 — Real terrain & polish
 - [ ] Adjustable sun direction (azimuth / elevation sliders).
 - [ ] Explicit view rotation controls (buttons / snap to 90°) in addition to right-drag orbit.

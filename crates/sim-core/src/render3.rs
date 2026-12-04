@@ -175,7 +175,7 @@ const _: () = assert!(size_of::<ViewUniforms3>() == 256);
 
 const SHADOW_SIZE: u32 = 2048;
 /// Every n-th particle emits powder; must match POWDER_STRIDE in render3d.wgsl.
-const POWDER_STRIDE: u32 = 4;
+const POWDER_STRIDE: u32 = 8;
 const EYE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Clear value of the eye-depth targets: "no snow here" (matches NO_SNOW in the shader).

@@ -385,8 +385,8 @@ fn blur(coord: vec2<i32>, dir: vec2<i32>) -> f32 {
     }
     let size = vec2<i32>(textureDimensions(tex_blur_in));
     let radius_px = clamp(view.blur_world * view.px_per_m, 1.0, 32.0);
-    // At most ~17 taps per direction; the tap spacing grows with the radius.
-    let step = max(1, i32(ceil(radius_px / 8.0)));
+    // At most ~9 taps per direction; the tap spacing grows with the radius.
+    let step = max(1, i32(ceil(radius_px / 4.0)));
     let n = i32(radius_px) / step;
     let sigma_px = radius_px * 0.5;
     var sum = 0.0;
@@ -538,7 +538,7 @@ struct PowderOut {
     @location(1) alpha: f32,
 };
 
-const POWDER_STRIDE: u32 = 4u; // must match render3.rs
+const POWDER_STRIDE: u32 = 8u; // must match render3.rs
 
 @vertex
 fn powder_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PowderOut {
@@ -552,11 +552,11 @@ fn powder_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     }
     let c = QUAD[vi] * 2.0 - 1.0;
     // Puffs grow with speed and sit slightly behind and above the particle.
-    let r = clamp(0.12 * speed, 0.4, 2.2);
+    let r = clamp(0.15 * speed, 0.5, 2.5);
     let center = p.x - p.v * 0.05 + vec3<f32>(0.0, 0.3 * r, 0.0);
     out.pos = to_clip(center + (view.right * c.x + view.up * c.y) * r);
     out.local = c;
-    out.alpha = 0.22 * smoothstep(view.powder_speed, view.powder_speed * 3.0, speed);
+    out.alpha = 0.3 * smoothstep(view.powder_speed, view.powder_speed * 3.0, speed);
     return out;
 }
 

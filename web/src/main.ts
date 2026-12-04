@@ -53,9 +53,13 @@ async function main() {
   await init();
 
   const canvas = $<HTMLCanvasElement>("sim");
-  // The smoothed snow surface doesn't need full retina resolution; 1.5× halves the cost of the
-  // screen-space passes compared to 2×.
-  const dpr = () => Math.min(window.devicePixelRatio || 1, 1.5);
+  // Render resolution in canvas pixels per CSS pixel. The smoothed snow surface doesn't need
+  // full retina resolution; "Auto" adapts it to the measured GPU time (dynamic resolution).
+  const MAX_SCALE = 1.5;
+  const MIN_SCALE = 0.6;
+  let renderScale = Math.min(window.devicePixelRatio || 1, MAX_SCALE);
+  let autoScale = true;
+  const dpr = () => renderScale;
   const sizeCanvas = () => {
     canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr()));
     canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr()));
@@ -73,10 +77,47 @@ async function main() {
   // Dev builds: expose the simulator for debugging from the console.
   if (import.meta.env.DEV) (window as unknown as { sim: Simulator }).sim = sim;
 
+  const applyScale = (scale: number) => {
+    const clamped = Math.min(Math.max(scale, MIN_SCALE), Math.min(window.devicePixelRatio || 1, MAX_SCALE));
+    if (Math.abs(clamped - renderScale) < 0.01) return;
+    renderScale = clamped;
+    sizeCanvas();
+    sim.resize(canvas.width, canvas.height);
+    $("render-scale-value").textContent = `${Math.round(100 * renderScale)}%`;
+  };
   new ResizeObserver(() => {
     sizeCanvas();
     sim.resize(canvas.width, canvas.height);
   }).observe(canvas);
+  $<HTMLSelectElement>("render-quality").addEventListener("change", (e) => {
+    const v = (e.target as HTMLSelectElement).value;
+    autoScale = v === "auto";
+    if (!autoScale) applyScale(Number(v));
+  });
+  $("render-scale-value").textContent = `${Math.round(100 * renderScale)}%`;
+
+  // Dynamic resolution: keep the GPU frame under ~14 ms (simulation included) by trading pixels.
+  let slowTime = 0;
+  let fastTime = 0;
+  const adaptScale = (gpuMs: number, dtMs: number, active: boolean) => {
+    if (!autoScale || Number.isNaN(gpuMs) || !active) return;
+    if (gpuMs > 14) {
+      slowTime += dtMs;
+      fastTime = 0;
+    } else if (gpuMs < 9) {
+      fastTime += dtMs;
+      slowTime = 0;
+    } else {
+      slowTime = fastTime = 0;
+    }
+    if (slowTime > 700) {
+      applyScale(renderScale - 0.15);
+      slowTime = 0;
+    } else if (fastTime > 2500) {
+      applyScale(renderScale + 0.1);
+      fastTime = 0;
+    }
+  };
 
   // ---- cutting ----
   const brush = $("brush-outline");
@@ -254,7 +295,7 @@ async function main() {
   const frameMs = new Rolling();
   const cpuMs = new Rolling();
   const ids = [
-    "fps", "gpu-ms", "cpu-ms", "particles", "grid", "cut-depth", "substeps", "sim-time",
+    "fps", "gpu-ms", "cpu-ms", "particles", "grid", "cut-depth", "sim-speed", "substeps", "sim-time",
     "slab-moving", "weak-failed", "max-speed",
   ];
   const el = Object.fromEntries(ids.map((id) => [id, $(id)]));
@@ -278,6 +319,7 @@ async function main() {
     cpuMs.push(performance.now() - t0);
 
     const s = sim.stats();
+    adaptScale(s.gpuMs, dt * 1000, !s.asleep && !paused);
     const sk = sim.skierScreen();
     skierEl.hidden = sk.length === 0;
     if (sk.length) {
@@ -305,6 +347,8 @@ async function main() {
       el["substeps"].classList.toggle("warn", s.throttled);
       el["substeps"].title = s.throttled ? "Substep cap reached: running slower than real time" : "";
       el["sim-time"].textContent = `${s.simTime.toFixed(2)} s`;
+      el["sim-speed"].textContent = s.asleep ? "at rest (idle)" : paused ? "paused" : `${Math.round(100 * s.realtime)}% of real time`;
+      el["sim-speed"].classList.toggle("warn", !s.asleep && !paused && s.realtime < 0.9);
       el["slab-moving"].textContent = pct(s.slabMoving);
       el["weak-failed"].textContent = pct(s.weakFailed);
       el["max-speed"].textContent = `${s.maxSpeed.toFixed(1)} m/s`;

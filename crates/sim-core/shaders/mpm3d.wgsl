@@ -24,6 +24,7 @@ struct SimParams3 {
 @group(0) @binding(4) var<storage, read> materials: array<Material>;
 @group(0) @binding(5) var<storage, read_write> block_flags: array<atomic<u32>>;
 
+const PARTICLE_WG: u32 = 128u; // must match PARTICLE_WG in solver3.rs
 const BLOCK: u32 = 4u; // 4×4×4 = 64 nodes = one grid_update workgroup
 const SIG_MIN: f32 = 0.05;
 const SIG_MAX: f32 = 20.0;
@@ -312,16 +313,8 @@ fn weights(fx: vec3<f32>) -> Weights {
     return Weights(vec3<f32>(w0.x, w1.x, w2.x), vec3<f32>(w0.y, w1.y, w2.y), vec3<f32>(w0.z, w1.z, w2.z));
 }
 
-@compute @workgroup_size(64)
-fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i >= P.num_particles {
-        return;
-    }
-    let p = particles[i];
-    if p.material == DEAD {
-        return;
-    }
+/// Scatter a particle's mass and momentum (including the stress impulse) to the grid.
+fn scatter(p: Particle3) {
     let m = materials[p.material];
     let mass = p.vol0 * m.density;
     let xg = p.x * P.inv_dx;
@@ -357,6 +350,19 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
+}
+
+@compute @workgroup_size(PARTICLE_WG)
+fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= P.num_particles {
+        return;
+    }
+    let p = particles[i];
+    if p.material == DEAD {
+        return;
+    }
+    scatter(p);
 }
 
 var<workgroup> block_active: u32;
@@ -411,17 +417,9 @@ fn grid_update(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
     grid_v[n] = vec4<f32>(v, 0.0);
 }
 
-@compute @workgroup_size(64)
-fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i >= P.num_particles {
-        return;
-    }
-    var p = particles[i];
-    if p.material == DEAD {
-        return;
-    }
-    let xg = p.x * P.inv_dx;
+/// Gather grid velocities, advect, update F, plasticity and stress (one MLS-MPM G2P step).
+fn gather_update(p: ptr<function, Particle3>) {
+    let xg = (*p).x * P.inv_dx;
     let base = vec3<i32>(floor(xg - 0.5));
     let fx = xg - vec3<f32>(base);
     let w = weights(fx);
@@ -445,14 +443,44 @@ fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    p.v = new_v;
-    p.C = new_c;
-    p.x += P.dt * new_v;
+    (*p).v = new_v;
+    (*p).C = new_c;
+    (*p).x += P.dt * new_v;
     let lo = vec3<f32>(2.0 * P.dx);
     let hi = vec3<f32>(P.grid - vec3<u32>(3u)) * P.dx;
-    p.x = clamp(p.x, lo, hi);
+    (*p).x = clamp((*p).x, lo, hi);
     let identity = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-    p.F = (identity + P.dt * new_c) * p.F;
-    update_constitutive(&p, materials[p.material], P.plastic != 0u);
+    (*p).F = (identity + P.dt * new_c) * (*p).F;
+    update_constitutive(p, materials[(*p).material], P.plastic != 0u);
+}
+
+@compute @workgroup_size(PARTICLE_WG)
+fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= P.num_particles {
+        return;
+    }
+    var p = particles[i];
+    if p.material == DEAD {
+        return;
+    }
+    gather_update(&p);
     particles[i] = p;
 }
+
+/// Fused G2P + next substep's P2G: each particle is read and written once per substep.
+@compute @workgroup_size(PARTICLE_WG)
+fn g2p2g(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i >= P.num_particles {
+        return;
+    }
+    var p = particles[i];
+    if p.material == DEAD {
+        return;
+    }
+    gather_update(&p);
+    particles[i] = p;
+    scatter(p);
+}
+

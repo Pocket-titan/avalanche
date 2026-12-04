@@ -524,8 +524,8 @@ fn bench3() {
         let fresh = Solver3::new(&ctx.device, Scene3::build(Scene3Config { dx, ..Default::default() }));
         let k = fresh.profile_kernels(&ctx.device, &ctx.queue, 50);
         println!(
-            "         kernels: p2g {:.3} ms, grid_update {:.3} ms (all blocks idle-checked), g2p {:.3} ms",
-            k[0], k[1], k[2]
+            "         kernels: p2g {:.3} ms, grid_update {:.3} ms, g2p {:.3} ms, fused g2p2g {:.3} ms",
+            k[0], k[1], k[2], k[3]
         );
         println!(
             "{dx:>6.2} {:>10} {:>14} {:>10.3} {ms:>12.4} {:>9.0} ({:.1} ms)",

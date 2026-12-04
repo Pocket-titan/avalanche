@@ -267,7 +267,7 @@ impl Default for SceneConfig {
             // Base snow is frozen to the ground: high enough to prevent glide up to ~60°.
             ground_friction: 2.0,
             cfl: 0.45,
-            max_flow_speed: 25.0,
+            max_flow_speed: 12.0,
             settle_time: 2.0,
             settle_damping: 6.0,
         }

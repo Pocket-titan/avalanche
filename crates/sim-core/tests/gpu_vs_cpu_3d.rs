@@ -145,3 +145,23 @@ fn stats3_count_layers() {
     let count = |m| scene.particles.iter().filter(|p| p.material == m).count() as u32;
     assert_eq!((s.slab_alive, s.weak_alive), (count(CLASSIC_SLAB), count(CLASSIC_WEAK)));
 }
+
+#[test]
+fn explosive_makes_a_crater_and_kicks_snow() {
+    let Some(ctx) = gpu() else { return };
+    let scene = small_scene(12.0e3);
+    let solver = Solver3::new(&ctx.device, scene.clone());
+    let t = scene.terrain;
+    let total = scene.config.total_thickness();
+    let (x, z) = (4.0, 1.5);
+    let n = t.normal(x, z);
+    let surface = [x + n[0] * total, t.height(x, z) + n[1] * total, z + n[2] * total];
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_impulse(&ctx.queue, &mut enc, sim_core::Impulse::explosive(surface, 1.0, 3.5, 12.0));
+    ctx.queue.submit(Some(enc.finish()));
+    let parts = solver.read_particles(&ctx.device, &ctx.queue);
+    let dead = parts.iter().filter(|p| p.material == sim_model::material_id::DEAD).count();
+    let kicked = parts.iter().filter(|p| p.v.iter().map(|c| c * c).sum::<f32>().sqrt() > 1.0).count();
+    eprintln!("explosive: {dead} removed, {kicked} kicked > 1 m/s");
+    assert!(dead > 100 && kicked > 100);
+}

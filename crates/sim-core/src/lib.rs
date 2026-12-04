@@ -16,10 +16,11 @@ mod timer;
 pub use gpu::{GpuContext, InitError, Presenter};
 pub use render::{Camera, ColorMode};
 pub use render3::Camera3;
+
 pub use sim_model::three::{Scene3, Scene3Config};
 pub use sim_model::{Controls, Scene, SceneConfig};
 pub use solver::{CutSegment, GpuParticle, GpuStats, MOVING_SPEED, Solver, initial_particles};
-pub use solver3::{CutSegment3, GpuParticle3, Solver3, initial_particles3};
+pub use solver3::{CutSegment3, GpuParticle3, Impulse, Solver3, initial_particles3};
 pub use timer::GpuTimer;
 
 use render::Renderer;
@@ -69,6 +70,54 @@ impl Default for Brush {
     fn default() -> Self {
         Self { radius: 0.12, growth: 0.4, max_radius: 0.8, depth: 0.3, depth_growth: 1.0, weak_only: false }
     }
+}
+
+/// What the pointer does on the snow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    /// Drag to saw (2D and 3D).
+    #[default]
+    Saw,
+    /// Drag a track; a skier then follows it, loading the snowpack (3D).
+    Skier,
+    /// Click to set off a charge (3D).
+    Explosive,
+}
+
+/// Skier load: ~80 kg + skis, spread through the top of the snowpack under the skis.
+const SKIER_SPEED: f32 = 6.0; // m/s
+const SKIER_RADIUS: f32 = 0.7; // m
+const SKIER_DEPTH: f32 = 0.3; // load centre below the snow surface (m)
+const SKIER_ACCEL: f32 = 30.0; // m/s² on the snow in the footprint (≈ 800 N over ~25 kg)
+
+struct Skier {
+    path: Vec<[f32; 3]>,
+    /// Distance travelled along the path (m).
+    s: f32,
+    recording: bool,
+}
+
+impl Skier {
+    fn length(&self) -> f32 {
+        self.path.windows(2).map(|w| dist(w[0], w[1])).sum()
+    }
+
+    fn position(&self) -> Option<[f32; 3]> {
+        let mut left = self.s;
+        for w in self.path.windows(2) {
+            let l = dist(w[0], w[1]);
+            if left <= l {
+                let t = if l > 0.0 { left / l } else { 0.0 };
+                return Some([0, 1, 2].map(|k| w[0][k] + t * (w[1][k] - w[0][k])));
+            }
+            left -= l;
+        }
+        None
+    }
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 struct PointerState {
@@ -236,6 +285,9 @@ pub struct Simulator {
     pointer: Option<PointerState>,
     /// Sun (azimuth, elevation) in degrees for the 3D renderer.
     sun: (f32, f32),
+    pub tool: Tool,
+    skier: Option<Skier>,
+    pending_explosions: Vec<[f32; 3]>,
 }
 
 impl Simulator {
@@ -274,6 +326,9 @@ impl Simulator {
             brush: Brush::default(),
             pointer: None,
             sun: (80.0, 53.0),
+            tool: Tool::default(),
+            skier: None,
+            pending_explosions: Vec::new(),
         })
     }
 
@@ -323,6 +378,8 @@ impl Simulator {
         self.settled = false;
         self.pointer = None;
         self.ms_per_substep = 0.0;
+        self.skier = None;
+        self.pending_explosions.clear();
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -437,12 +494,21 @@ impl Simulator {
         }
     }
 
-    /// Start cutting at a pixel position (device pixels, origin top-left).
+    /// The active tool, falling back to the saw in 2D (other tools are 3D only).
+    fn active_tool(&self) -> Tool {
+        if self.dim() == Dim::Two { Tool::Saw } else { self.tool }
+    }
+
+    /// Pointer pressed at a pixel position (device pixels, origin top-left).
     pub fn pointer_down(&mut self, px: [f32; 2]) {
         let hit = self.pick(px);
         self.pointer = Some(PointerState { last: hit, held: 0.0 });
-        if let Some(h) = hit {
-            self.push_cut(h, h);
+        let Some(h) = hit else { return };
+        match self.active_tool() {
+            Tool::Saw => self.push_cut(h, h),
+            // Queued until settling finishes (applied in record_triggers).
+            Tool::Explosive => self.pending_explosions.push(h),
+            Tool::Skier => self.skier = Some(Skier { path: vec![h], s: 0.0, recording: true }),
         }
     }
 
@@ -450,8 +516,21 @@ impl Simulator {
         let Some(p) = &self.pointer else { return };
         let last = p.last;
         let hit = self.pick(px);
-        if let (Some(a), Some(b)) = (last, hit) {
-            self.push_cut(a, b);
+        match self.active_tool() {
+            Tool::Saw => {
+                if let (Some(a), Some(b)) = (last, hit) {
+                    self.push_cut(a, b);
+                }
+            }
+            Tool::Skier => {
+                if let (Some(sk), Some(h)) = (&mut self.skier, hit)
+                    && sk.recording
+                    && sk.path.last().is_none_or(|&l| dist(l, h) > 0.3)
+                {
+                    sk.path.push(h);
+                }
+            }
+            Tool::Explosive => {}
         }
         if let Some(p) = &mut self.pointer {
             p.last = hit;
@@ -460,6 +539,22 @@ impl Simulator {
 
     pub fn pointer_up(&mut self) {
         self.pointer = None;
+        if let Some(sk) = &mut self.skier
+            && sk.recording
+        {
+            sk.recording = false;
+            if sk.length() < 1.0 {
+                self.skier = None; // too short to ski
+            }
+        }
+    }
+
+    /// Screen position of the skier (device pixels), if one is on the slope.
+    pub fn skier_screen(&self) -> Option<[f32; 2]> {
+        let World::Three { camera, .. } = &self.world else { return None };
+        let sk = self.skier.as_ref()?;
+        let p = if sk.recording { *sk.path.last()? } else { sk.position()? };
+        Some(camera.project(p, self.presenter.config.width, self.presenter.config.height))
     }
 
     /// Rotate the 3D camera (radians). No-op in 2D.
@@ -636,6 +731,7 @@ impl Simulator {
 
         self.update_cost(dt);
         let substeps = self.plan_substeps(dt);
+        self.record_triggers(&mut encoder, substeps);
         let solver = self.world.solver_mut();
         let controls = solver.controls_at(self.sim_time);
         solver.set_controls(&self.ctx.queue, controls);
@@ -676,6 +772,38 @@ impl Simulator {
         // Drive map_async callbacks on native; a no-op on WebGPU.
         let _ = self.ctx.device.poll(wgpu::PollType::Poll);
         self.frame += 1;
+    }
+
+    /// Explosives and the skier load (3D). One impulse per frame: its parameters are a uniform.
+    fn record_triggers(&mut self, encoder: &mut wgpu::CommandEncoder, substeps: u32) {
+        // Triggers made during settling wait for it to finish (it becomes the reset snapshot).
+        if !self.settled {
+            return;
+        }
+        let World::Three { solver, .. } = &self.world else { return };
+        let queue = &self.ctx.queue;
+        if let Some(c) = self.pending_explosions.pop() {
+            // ~1 kg charge at the surface: 1 m crater, kick fading out over 3.5 m.
+            solver.record_impulse(queue, encoder, Impulse::explosive(c, 1.0, 3.5, 12.0));
+            return;
+        }
+        let frame_dt = substeps as f32 * solver.scene.dt;
+        let terrain = solver.scene.terrain;
+        if let Some(sk) = &mut self.skier
+            && !sk.recording
+            && frame_dt > 0.0
+        {
+            sk.s += SKIER_SPEED * frame_dt;
+            match sk.position() {
+                Some(p) => {
+                    let n = terrain.normal(p[0], p[2]);
+                    let c = [0, 1, 2].map(|k| p[k] - n[k] * SKIER_DEPTH);
+                    let load = Impulse::load(c, SKIER_RADIUS, [0.0, -1.0, 0.0], SKIER_ACCEL * frame_dt);
+                    solver.record_impulse(queue, encoder, load);
+                }
+                None => self.skier = None, // reached the end of the track
+            }
+        }
     }
 
     pub fn stats(&self) -> FrameStats {

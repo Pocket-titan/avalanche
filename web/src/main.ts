@@ -70,6 +70,8 @@ async function main() {
     return;
   }
   $("adapter").textContent = sim.adapterName();
+  // Dev builds: expose the simulator for debugging from the console.
+  if (import.meta.env.DEV) (window as unknown as { sim: Simulator }).sim = sim;
 
   new ResizeObserver(() => {
     sizeCanvas();
@@ -91,7 +93,7 @@ async function main() {
     if (!orbiting && e.button === 0) sim.pointerDown(...lastPos);
   });
   canvas.addEventListener("pointermove", (e) => {
-    brush.hidden = orbiting;
+    brush.hidden = orbiting || tool !== 0;
     brush.style.left = `${e.clientX}px`;
     brush.style.top = `${e.clientY}px`;
     const p = devicePos(e);
@@ -209,7 +211,8 @@ async function main() {
     setSlider("slope", DEFAULTS[dim].slope);
     layers.loadScenario(0);
     fillQuality(dim);
-    for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons"]) $(id).hidden = dim !== 3;
+    for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools"]) $(id).hidden = dim !== 3;
+    if (dim !== 3) setTool(0);
     $("saw-hint").textContent =
       dim === 3
         ? "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom."
@@ -217,6 +220,25 @@ async function main() {
   };
   dimension.addEventListener("change", applyDimension);
   applyDimension();
+  // Trigger tools (skier and explosive are 3D only).
+  let tool = 0;
+  const TOOL_HINTS = [
+    "",
+    "Drag a track across the slope; a skier follows it at 6 m/s and loads the snowpack.",
+    "Click on the snow to set off a charge.",
+  ];
+  const toolButtons = [...document.querySelectorAll<HTMLButtonElement>("#tools button")];
+  const setTool = (t: number) => {
+    tool = t;
+    sim.setTool(t);
+    for (const b of toolButtons) b.classList.toggle("active", Number(b.dataset.tool) === t);
+    $("tool-hint").textContent = TOOL_HINTS[t];
+    $("tool-hint").hidden = t === 0;
+    $("saw-hint").hidden = t !== 0;
+  };
+  for (const b of toolButtons) b.addEventListener("click", () => setTool(Number(b.dataset.tool)));
+  const skierEl = $("skier");
+
   // View rotation and sun.
   $("rot-left").addEventListener("click", () => sim.rotateView(-1));
   $("rot-right").addEventListener("click", () => sim.rotateView(1));
@@ -256,6 +278,12 @@ async function main() {
     cpuMs.push(performance.now() - t0);
 
     const s = sim.stats();
+    const sk = sim.skierScreen();
+    skierEl.hidden = sk.length === 0;
+    if (sk.length) {
+      skierEl.style.left = `${sk[0] / dpr()}px`;
+      skierEl.style.top = `${sk[1] / dpr()}px`;
+    }
     // Brush outline every frame (it grows while held).
     if (Math.abs(s.brushPx - brushPx) > 0.5) {
       brushPx = s.brushPx;

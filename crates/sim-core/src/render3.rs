@@ -9,6 +9,9 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Terrain mesh cell size (m).
 const TERRAIN_STEP: f32 = 0.5;
 
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -81,6 +84,16 @@ impl Camera3 {
 
     pub fn zoom(&mut self, factor: f32) {
         self.half_height = (self.half_height * factor).clamp(1.0, 4.0 * self.radius);
+    }
+
+    /// Project a world point to pixel coordinates (origin top-left).
+    pub fn project(&self, p: [f32; 3], width: u32, height: u32) -> [f32; 2] {
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        let (right, up, _) = self.basis();
+        let d = sub(p, self.target);
+        let nx = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / (self.half_height * aspect);
+        let ny = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / self.half_height;
+        [(nx * 0.5 + 0.5) * width as f32, (0.5 - ny * 0.5) * height as f32]
     }
 
     /// Ray (origin, direction) through a pixel (origin top-left).

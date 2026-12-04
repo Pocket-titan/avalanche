@@ -161,6 +161,34 @@ struct CutParams3 {
     terrain: GpuTerrain3,
 }
 
+/// A trigger applied directly to particles. Must match `ImpulseParams` in impulse3d.wgsl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Impulse {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub dir: [f32; 3],
+    pub crater: f32,
+    pub num_particles: u32,
+    /// 0 = explosive, 1 = skier load.
+    pub mode: u32,
+    pub strength: f32,
+    pub _pad: f32,
+}
+
+impl Impulse {
+    /// Explosive charge at `center`: crater of radius `crater`, radial kick of up to
+    /// `speed` m/s fading to zero at `radius`.
+    pub fn explosive(center: [f32; 3], crater: f32, radius: f32, speed: f32) -> Self {
+        Self { center, radius, dir: [0.0; 3], crater, num_particles: 0, mode: 0, strength: speed, _pad: 0.0 }
+    }
+
+    /// Distributed load: velocity change `dv` (m/s) along `dir` within `radius` of `center`.
+    pub fn load(center: [f32; 3], radius: f32, dir: [f32; 3], dv: f32) -> Self {
+        Self { center, radius, dir, crater: 0.0, num_particles: 0, mode: 1, strength: dv, _pad: 0.0 }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct StatsParams {
@@ -222,6 +250,10 @@ pub struct Solver3 {
     stats_group: wgpu::BindGroup,
     stats: wgpu::ComputePipeline,
     stats_readback: ReadbackRing,
+
+    impulse_params: wgpu::Buffer,
+    impulse_group: wgpu::BindGroup,
+    impulse: wgpu::ComputePipeline,
 }
 
 impl Solver3 {
@@ -310,6 +342,12 @@ impl Solver3 {
         let stats_group = bind(device, &stats_layout, &[&stats_params, &particles, &materials, &stats_buffer]);
         let stats_readback = ReadbackRing::new(device, size_of::<GpuStats>() as u64, "stats3 readback");
 
+        let impulse_params = empty("impulse params", size_of::<Impulse>() as u64, U::UNIFORM | U::COPY_DST);
+        let module = shader::module3(device, "impulse3d.wgsl", include_str!("../shaders/impulse3d.wgsl"));
+        let (impulse_layout, mut impulse) =
+            pipelines_for_module(device, "impulse3d.wgsl", &module, &[uniform(0), storage(1, false)], &["impulse"]);
+        let impulse_group = bind(device, &impulse_layout, &[&impulse_params, &particles]);
+
         Self {
             num_particles,
             particles,
@@ -330,6 +368,9 @@ impl Solver3 {
             stats_group,
             stats: stats.pop().unwrap(),
             stats_readback,
+            impulse_params,
+            impulse_group,
+            impulse: impulse.pop().unwrap(),
             scene,
         }
     }
@@ -378,6 +419,20 @@ impl Solver3 {
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cut3d"), timestamp_writes: None });
         pass.set_pipeline(&self.cut);
         pass.set_bind_group(0, &self.cut_group, &[]);
+        pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
+    }
+
+    /// Apply a trigger (explosive or load). One per submission: the parameters are a uniform.
+    pub fn record_impulse(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, impulse: Impulse) {
+        if self.num_particles == 0 {
+            return;
+        }
+        let p = Impulse { num_particles: self.num_particles, ..impulse };
+        queue.write_buffer(&self.impulse_params, 0, bytemuck::bytes_of(&p));
+        let mut pass = encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("impulse3d"), timestamp_writes: None });
+        pass.set_pipeline(&self.impulse);
+        pass.set_bind_group(0, &self.impulse_group, &[]);
         pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
     }
 

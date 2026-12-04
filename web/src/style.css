@@ -119,3 +119,9 @@ dl.terms dd { margin: 2px 0 0 0; text-align: left; color: #c3cfdf; }
 dialog code { font-size: 12.5px; background: rgba(255,255,255,0.08); padding: 0 4px; border-radius: 3px; }
 dialog .sources { font-size: 12.5px; color: #9fb0c6; }
 .buttons[hidden] { display: none; }
+
+.segmented button.active { background: rgba(143, 182, 255, 0.28); border-color: rgba(143, 182, 255, 0.6); }
+#skier { position: fixed; pointer-events: none; font-size: 26px; transform: translate(-50%, -85%);
+  filter: drop-shadow(0 2px 2px rgba(0,0,0,0.5)); }
+#skier[hidden] { display: none; }
+p[hidden] { display: none; }

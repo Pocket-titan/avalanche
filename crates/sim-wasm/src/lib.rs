@@ -230,6 +230,22 @@ impl Simulator {
         self.inner.brush.weak_only = on;
     }
 
+    /// Pointer tool: 0 = saw, 1 = skier, 2 = explosive (skier/explosive are 3D only).
+    #[wasm_bindgen(js_name = setTool)]
+    pub fn set_tool(&mut self, tool: u32) {
+        self.inner.tool = match tool {
+            1 => sim_core::Tool::Skier,
+            2 => sim_core::Tool::Explosive,
+            _ => sim_core::Tool::Saw,
+        };
+    }
+
+    /// Skier position on screen (device pixels) as [x, y], or empty if there is no skier.
+    #[wasm_bindgen(js_name = skierScreen)]
+    pub fn skier_screen(&self) -> Vec<f32> {
+        self.inner.skier_screen().map_or_else(Vec::new, |p| p.to_vec())
+    }
+
     /// Base brush radius in metres.
     #[wasm_bindgen(js_name = setBrushRadius)]
     pub fn set_brush_radius(&mut self, m: f32) {

@@ -4,6 +4,7 @@
 //! it's easy to check against the papers and to diff against the WGSL.
 
 pub mod constitutive;
+pub mod three;
 
 use constitutive::MatConst;
 use sim_model::{GRAVITY, Scene, Terrain, material_id};

@@ -41,6 +41,13 @@ pub struct MatConst {
     pub m_res: f64,
 }
 
+impl MatConst {
+    /// 3D material constants (bulk modulus and Drucker–Prager slope differ from 2D).
+    pub fn from3(s: &SnowMaterial) -> Self {
+        Self { kappa: s.bulk3() as f64, m_res: s.residual_m3() as f64, ..Self::from(s) }
+    }
+}
+
 impl From<&SnowMaterial> for MatConst {
     fn from(s: &SnowMaterial) -> Self {
         let (mu, lambda) = s.lame();

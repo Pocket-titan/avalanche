@@ -1,0 +1,236 @@
+//! 3D scene: heightfield terrain and layered snowpack.
+//!
+//! Axes: x = down the fall line, y = up, z = across the slope.
+//! The terrain functions are mirrored exactly in `sim-core/shaders/common3d.wgsl`.
+
+use crate::{Controls, Layer, SceneConfig, material_id, presets};
+
+/// Heightfield: the 2D slope profile along x, plus a cross-slope bowl and gentle roughness.
+///
+/// `h(x, z) = profile(x) + bowl·(z − z_mid)² + rough·sin(kx·x)·sin(kz·z)`
+/// with `profile = smax(y_flat + slope_tan·(x_toe − x), y_flat, blend)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Terrain3 {
+    pub slope_tan: f32,
+    pub x_toe: f32,
+    pub y_flat: f32,
+    pub blend: f32,
+    /// Cross-slope curvature (1/m): > 0 makes a gully/bowl that channels the flow.
+    pub bowl: f32,
+    pub z_mid: f32,
+    /// Roughness amplitude (m).
+    pub rough: f32,
+    pub rough_kx: f32,
+    pub rough_kz: f32,
+}
+
+impl Terrain3 {
+    fn line(&self, x: f32) -> f32 {
+        self.y_flat + self.slope_tan * (self.x_toe - x)
+    }
+
+    fn weight(&self, x: f32) -> f32 {
+        (0.5 + 0.5 * (self.line(x) - self.y_flat) / self.blend).clamp(0.0, 1.0)
+    }
+
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        let (a, b, h) = (self.line(x), self.y_flat, self.weight(x));
+        let profile = b + (a - b) * h + self.blend * h * (1.0 - h);
+        let dz = z - self.z_mid;
+        profile + self.bowl * dz * dz + self.rough * (self.rough_kx * x).sin() * (self.rough_kz * z).sin()
+    }
+
+    /// (∂h/∂x, ∂h/∂z).
+    pub fn gradient(&self, x: f32, z: f32) -> [f32; 2] {
+        let (sx, cx) = (self.rough_kx * x).sin_cos();
+        let (sz, cz) = (self.rough_kz * z).sin_cos();
+        [
+            -self.slope_tan * self.weight(x) + self.rough * self.rough_kx * cx * sz,
+            2.0 * self.bowl * (z - self.z_mid) + self.rough * self.rough_kz * sx * cz,
+        ]
+    }
+
+    /// Approximate signed distance (positive above ground).
+    pub fn sdf(&self, p: [f32; 3]) -> f32 {
+        let g = self.gradient(p[0], p[2]);
+        (p[1] - self.height(p[0], p[2])) / (1.0 + g[0] * g[0] + g[1] * g[1]).sqrt()
+    }
+
+    /// Outward unit normal.
+    pub fn normal(&self, x: f32, z: f32) -> [f32; 3] {
+        let g = self.gradient(x, z);
+        let inv = 1.0 / (1.0 + g[0] * g[0] + g[1] * g[1]).sqrt();
+        [-g[0] * inv, inv, -g[1] * inv]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scene3Config {
+    pub slope_deg: f32,
+    /// Domain size (m): x (fall line), y (up), z (across).
+    pub domain: [f32; 3],
+    pub dx: f32,
+    pub ppc_axis: u32,
+    /// Bottom to top: base, weak layer, slab.
+    pub layers: [Layer; material_id::COUNT],
+    pub ground_friction: f32,
+    pub bowl: f32,
+    pub roughness: f32,
+    pub cfl: f32,
+    pub max_flow_speed: f32,
+    pub settle_time: f32,
+    pub settle_damping: f32,
+}
+
+impl Default for Scene3Config {
+    fn default() -> Self {
+        Self {
+            slope_deg: 38.0,
+            domain: [30.0, 18.0, 12.0],
+            dx: 0.25,
+            ppc_axis: 2,
+            // Thicker than 2D: the weak zone must still span ≥ 2 cells at dx 0.25.
+            layers: [
+                Layer { thickness: 0.25, material: presets::BASE },
+                Layer { thickness: 0.5, material: presets::WEAK },
+                Layer { thickness: 1.0, material: presets::SLAB },
+            ],
+            ground_friction: 2.0,
+            bowl: 0.01,
+            roughness: 0.15,
+            cfl: 0.3,
+            max_flow_speed: 25.0,
+            settle_time: 2.0,
+            settle_damping: 6.0,
+        }
+    }
+}
+
+impl Scene3Config {
+    pub fn total_thickness(&self) -> f32 {
+        self.layers.iter().map(|l| l.thickness).sum()
+    }
+
+    /// Same settling schedule as 2D.
+    pub fn controls_at(&self, t: f32) -> Controls {
+        SceneConfig { settle_time: self.settle_time, settle_damping: self.settle_damping, ..Default::default() }
+            .controls_at(t)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ParticleInit3 {
+    pub x: [f32; 3],
+    pub vol0: f32,
+    pub material: u32,
+    pub alpha: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scene3 {
+    pub config: Scene3Config,
+    pub terrain: Terrain3,
+    pub particles: Vec<ParticleInit3>,
+    pub grid: [u32; 3],
+    pub dt: f32,
+    pub mass_ref: f32,
+}
+
+impl Scene3 {
+    pub fn build(config: Scene3Config) -> Self {
+        let [w, h, d] = config.domain;
+        let dx = config.dx;
+        let grid = [(w / dx).ceil() as u32, (h / dx).ceil() as u32, (d / dx).ceil() as u32];
+
+        let slope_tan = config.slope_deg.to_radians().tan();
+        let y_flat = 2.0;
+        let margin_top = 4.0;
+        let x_toe = (0.65 * w).min((h - y_flat - margin_top - config.bowl * 0.25 * d * d) / slope_tan.max(1e-3));
+        let terrain = Terrain3 {
+            slope_tan,
+            x_toe,
+            y_flat,
+            blend: 5.0,
+            bowl: config.bowl,
+            z_mid: 0.5 * d,
+            rough: config.roughness,
+            rough_kx: 0.45,
+            rough_kz: 0.6,
+        };
+
+        let spacing = dx / config.ppc_axis as f32;
+        let vol0 = spacing * spacing * spacing;
+        let total = config.total_thickness();
+        let margin = 2.0 * dx + 0.5 * spacing;
+        let (x_lo, x_hi) = (margin, w - 3.0 * dx);
+        let (z_lo, z_hi) = (margin, d - 3.0 * dx);
+        let nx = ((x_hi - x_lo) / spacing) as u32;
+        let nz = ((z_hi - z_lo) / spacing) as u32;
+        let mut particles = Vec::new();
+        for k in 0..nz {
+            let z = z_lo + k as f32 * spacing;
+            for i in 0..nx {
+                let x = x_lo + i as f32 * spacing;
+                // Only scan the vertical band that can contain snow at this column.
+                let ground = terrain.height(x, z);
+                let (y0, y1) = (ground - spacing, (ground + 2.0 * total).min(h - 3.0 * dx));
+                let mut y = (y0 / spacing).floor() * spacing + 0.5 * spacing;
+                while y < y1 {
+                    let p = [x, y, z];
+                    let dist = terrain.sdf(p);
+                    if dist > 0.0 && dist <= total {
+                        let mut top = 0.0;
+                        for (id, layer) in config.layers.iter().enumerate() {
+                            top += layer.thickness;
+                            if dist <= top {
+                                let alpha = layer.material.alpha0_3();
+                                particles.push(ParticleInit3 { x: p, vol0, material: id as u32, alpha });
+                                break;
+                            }
+                        }
+                    }
+                    y += spacing;
+                }
+            }
+        }
+
+        let max_wave = config.layers.iter().map(|l| l.material.wave_speed()).fold(0.0, f32::max);
+        let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
+        let mass_ref = vol0 * config.layers[material_id::SLAB as usize].material.density;
+        Self { config, terrain, particles, grid, dt, mass_ref }
+    }
+
+    pub fn material(&self, id: u32) -> &crate::SnowMaterial {
+        &self.config.layers[id as usize].material
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gradient_matches_finite_differences() {
+        let s = Scene3::build(Scene3Config::default());
+        let t = s.terrain;
+        let e = 1e-3;
+        for (x, z) in [(3.0, 2.0), (10.0, 6.0), (18.5, 9.1), (25.0, 3.3)] {
+            let g = t.gradient(x, z);
+            let fx = (t.height(x + e, z) - t.height(x - e, z)) / (2.0 * e);
+            let fz = (t.height(x, z + e) - t.height(x, z - e)) / (2.0 * e);
+            assert!((g[0] - fx).abs() < 2e-2 && (g[1] - fz).abs() < 2e-2, "({x},{z}): {g:?} vs ({fx},{fz})");
+        }
+    }
+
+    #[test]
+    fn default_scene_is_layered_and_in_budget() {
+        let s = Scene3::build(Scene3Config::default());
+        let n = s.particles.len();
+        assert!(n > 100_000 && n < 600_000, "{n} particles");
+        for p in s.particles.iter().step_by(97) {
+            let d = s.terrain.sdf(p.x);
+            assert!(d > 0.0 && d <= s.config.total_thickness() + 1e-4);
+            assert!(p.x.iter().zip(s.config.domain).all(|(&c, l)| c > 0.0 && c < l));
+        }
+    }
+}

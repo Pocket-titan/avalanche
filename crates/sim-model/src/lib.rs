@@ -7,6 +7,8 @@
 /// Standard gravity (m/s²).
 pub const GRAVITY: f32 = 9.81;
 
+pub mod three;
+
 /// A 2D slope that smoothly flattens into a runout zone.
 ///
 /// The ground is the smooth maximum of an inclined line and a flat floor:
@@ -95,6 +97,7 @@ impl SnowMaterial {
     }
 
     /// 2D (plane strain) bulk modulus κ = λ + μ, also used as the hardening modulus K.
+    /// (Unsuffixed methods are 2D; `*3` variants are 3D.)
     pub fn bulk(&self) -> f32 {
         let (mu, lambda) = self.lame();
         lambda + mu
@@ -111,9 +114,26 @@ impl SnowMaterial {
         3f32.sqrt() * self.residual_friction_deg.to_radians().sin()
     }
 
-    /// Initial α = log(J_p) that gives the configured p0.
+    /// Initial α = log(J_p) that gives the configured p0 (2D).
     pub fn alpha0(&self) -> f32 {
         -(self.p0 / self.bulk()).asinh() / self.hardening_xi
+    }
+
+    /// 3D bulk modulus κ = λ + 2μ/3, also the 3D hardening modulus.
+    pub fn bulk3(&self) -> f32 {
+        let (mu, lambda) = self.lame();
+        lambda + 2.0 * mu / 3.0
+    }
+
+    /// 3D Drucker–Prager slope matching Mohr–Coulomb in triaxial compression.
+    pub fn residual_m3(&self) -> f32 {
+        let s = self.residual_friction_deg.to_radians().sin();
+        6.0 * s / (3.0 - s)
+    }
+
+    /// Initial α for the configured p0 (3D).
+    pub fn alpha0_3(&self) -> f32 {
+        -(self.p0 / self.bulk3()).asinh() / self.hardening_xi
     }
 }
 

@@ -52,7 +52,9 @@ async function main() {
   await init();
 
   const canvas = $<HTMLCanvasElement>("sim");
-  const dpr = () => Math.min(window.devicePixelRatio || 1, 2);
+  // The smoothed snow surface doesn't need full retina resolution; 1.5× halves the cost of the
+  // screen-space passes compared to 2×.
+  const dpr = () => Math.min(window.devicePixelRatio || 1, 1.5);
   const sizeCanvas = () => {
     canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr()));
     canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr()));
@@ -199,6 +201,7 @@ async function main() {
   ];
   const el = Object.fromEntries(ids.map((id) => [id, $(id)]));
   const statusEl = $("status");
+  const breakdownEl = $("gpu-breakdown");
   const statusTitle = $("status-title");
   const statusDetail = $("status-detail");
   const settleBar = $("settle-bar");
@@ -229,6 +232,7 @@ async function main() {
       el["fps"].textContent = (1000 / frameMs.mean).toFixed(0);
       el["gpu-ms"].textContent = Number.isNaN(s.gpuMs) ? "n/a" : `${s.gpuMs.toFixed(2)} ms`;
       el["cpu-ms"].textContent = `${cpuMs.mean.toFixed(2)} ms`;
+      breakdownEl.textContent = sim.gpuBreakdown();
       el["particles"].textContent = s.particles.toLocaleString();
       el["grid"].textContent = s.gridD > 1 ? `${s.gridW}×${s.gridH}×${s.gridD}` : `${s.gridW}×${s.gridH}`;
       el["cut-depth"].textContent =

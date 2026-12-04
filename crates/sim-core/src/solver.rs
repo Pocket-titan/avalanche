@@ -422,7 +422,7 @@ impl Solver {
         if substeps == 0 || self.num_particles == 0 {
             return;
         }
-        let timestamp_writes = timer.and_then(|t| t.compute_pass());
+        let timestamp_writes = timer.and_then(|t| t.compute_pass("sim"));
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mpm"), timestamp_writes });
         pass.set_bind_group(0, &self.mpm_group, &[]);

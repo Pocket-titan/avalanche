@@ -65,6 +65,11 @@ impl GpuContext {
             .await
             .map_err(InitError::NoDevice)?;
 
+        // In the browser, uncaptured WebGPU errors (e.g. a shader rejected by the browser's
+        // stricter WGSL compiler) are otherwise easy to miss: always log them.
+        #[cfg(target_arch = "wasm32")]
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| log::error!("WebGPU error: {e}")));
+
         log::info!(
             "GPU: {} ({:?}, {:?}), timestamps: {timestamps}",
             adapter_info.name,

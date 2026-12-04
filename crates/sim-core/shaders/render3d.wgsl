@@ -1,101 +1,162 @@
-// 3D diorama view: sky, terrain heightfield, soil walls on the box sides, snow particles.
-// Orthographic camera given by its (pre-scaled) basis vectors: no matrices needed.
+// 3D diorama renderer.
+//
+// Passes (see render3.rs):
+//   shadow     terrain + walls + particles from the sun into a depth map
+//   scene      sky, terrain, soil walls (shadowed)
+//   particles  sphere imposters → eye depth (R32F) + albedo, depth-tested against terrain
+//   blur_h/v   bilateral blur of the eye depth → smooth snow surface
+//   composite  normals from the smoothed depth, snow shading (wrap light, blue shadows, sparkle)
+//   powder     soft translucent puffs around fast-moving particles
+//
+// The camera (and the sun) are orthographic, given by pre-scaled basis vectors.
 
 struct View3 {
     look_at: vec3<f32>,
-    point_size: f32,         // particle sprite diameter (m)
-    right_s: vec3<f32>,      // camera right / half-width   (world → NDC x)
-    color_mode: u32,         // 0 layers, 1 speed, 2 damage
-    up_s: vec3<f32>,         // camera up / half-height     (world → NDC y)
-    terrain_step: f32,       // terrain mesh cell size (m)
-    depth_s: vec3<f32>,      // eye direction / (2·radius)  (world → depth)
-    _pad0: f32,
-    right: vec3<f32>,        // unit vectors
-    _pad1: f32,
+    point_size: f32,          // particle sprite diameter (m)
+    right_s: vec3<f32>,       // camera right / half-width   (world → NDC x)
+    color_mode: u32,          // 0 layers, 1 speed, 2 damage
+    up_s: vec3<f32>,          // camera up / half-height     (world → NDC y)
+    terrain_step: f32,
+    depth_s: vec3<f32>,       // eye / (4·radius)            (world → depth)
+    time: f32,
+    right: vec3<f32>,
+    half_w: f32,              // visible half-width (m)
     up: vec3<f32>,
-    _pad2: f32,
-    eye: vec3<f32>,          // unit vector from target towards the eye
-    _pad3: f32,
-    light: vec3<f32>,        // unit vector towards the sun
-    _pad4: f32,
+    half_h: f32,              // visible half-height (m)
+    eye: vec3<f32>,           // unit vector from look_at towards the eye
+    radius: f32,              // scene bounding radius (m)
+    light: vec3<f32>,         // unit vector towards the sun
+    px_per_m: f32,
+    light_right_s: vec3<f32>, // sun camera basis, scaled to [-1, 1]
+    blur_world: f32,          // bilateral filter radius (m)
+    light_up_s: vec3<f32>,
+    depth_sigma: f32,         // bilateral depth tolerance (m)
+    light_depth_s: vec3<f32>,
+    powder_speed: f32,        // speed above which particles emit powder (m/s)
+    light_center: vec3<f32>,
+    res_x: f32,
     terrain: Terrain3,
     domain: vec3<f32>,
-    _pad5: f32,
+    res_y: f32,
 };
 
 @group(0) @binding(0) var<uniform> view: View3;
 @group(0) @binding(1) var<storage, read> particles: array<Particle3>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 
+@group(1) @binding(0) var shadow_map: texture_depth_2d;
+@group(1) @binding(1) var shadow_sampler: sampler_comparison;
+
+// Screen-space textures (blur and composite passes).
+@group(2) @binding(0) var tex_depth_raw: texture_2d<f32>;
+@group(2) @binding(1) var tex_depth_smooth: texture_2d<f32>;
+@group(2) @binding(2) var tex_albedo: texture_2d<f32>;
+@group(2) @binding(3) var tex_blur_in: texture_2d<f32>;
+
+const NO_SNOW: f32 = -1.0e9;
+const QUAD = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+);
+const SUN = vec3<f32>(1.0, 0.95, 0.88);
+const SKY = vec3<f32>(0.42, 0.55, 0.80);
+
 fn to_clip(p: vec3<f32>) -> vec4<f32> {
     let d = p - view.look_at;
     return vec4<f32>(dot(d, view.right_s), dot(d, view.up_s), 0.5 - dot(d, view.depth_s), 1.0);
 }
 
-fn shade(albedo: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let sun = max(dot(n, view.light), 0.0);
-    let sky = 0.5 + 0.5 * n.y; // hemispheric ambient
-    return albedo * (0.75 * sun + vec3<f32>(0.28, 0.32, 0.40) * sky);
+fn to_light_clip(p: vec3<f32>) -> vec4<f32> {
+    let d = p - view.light_center;
+    return vec4<f32>(dot(d, view.light_right_s), dot(d, view.light_up_s), 0.5 - dot(d, view.light_depth_s), 1.0);
 }
 
-// ---- sky ----------------------------------------------------------------------
+/// 1 = lit, 0 = in shadow (3×3 PCF). `n` offsets the lookup to avoid shadow acne.
+fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let c = to_light_clip(p + n * 0.08);
+    let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return 1.0;
+    }
+    let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let o = vec2<f32>(f32(x), f32(y)) * texel;
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o, c.z - 0.0015);
+        }
+    }
+    return sum / 9.0;
+}
 
-struct SkyOut {
+// Filmic tone curve (ACES fit). Output stays linear; the sRGB target encodes it.
+fn tonemap(c: vec3<f32>) -> vec3<f32> {
+    let x = c * 0.9;
+    return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn shade_ground(albedo: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    let vis = sun_visibility(p, n);
+    let sun = max(dot(n, view.light), 0.0) * vis;
+    let sky = 0.5 + 0.5 * n.y;
+    return tonemap(albedo * (SUN * 2.0 * sun + SKY * 0.7 * sky));
+}
+
+// ---- fullscreen + sky ---------------------------------------------------------------
+
+struct FsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
 
 @vertex
-fn sky_vs(@builtin(vertex_index) i: u32) -> SkyOut {
+fn fullscreen_vs(@builtin(vertex_index) i: u32) -> FsOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    var out: SkyOut;
-    out.pos = vec4<f32>(p * 2.0 - 1.0, 1.0, 1.0); // far plane
+    var out: FsOut;
+    out.pos = vec4<f32>(p * 2.0 - 1.0, 1.0, 1.0);
     out.uv = p;
     return out;
 }
 
 @fragment
-fn sky_fs(in: SkyOut) -> @location(0) vec4<f32> {
-    let c = mix(vec3<f32>(0.80, 0.86, 0.93), vec3<f32>(0.22, 0.40, 0.70), clamp(in.uv.y, 0.0, 1.0));
-    return vec4<f32>(c, 1.0);
+fn sky_fs(in: FsOut) -> @location(0) vec4<f32> {
+    let horizon = vec3<f32>(0.80, 0.86, 0.92);
+    let zenith = vec3<f32>(0.20, 0.38, 0.68);
+    return vec4<f32>(mix(horizon, zenith, pow(clamp(in.uv.y, 0.0, 1.0), 0.8)), 1.0);
 }
 
-// ---- terrain surface (procedural grid, no vertex buffer) ----------------------
+// ---- terrain + walls ------------------------------------------------------------------
 
 struct SurfOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) color: vec3<f32>,
-};
-
-const QUAD = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
-    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
-);
-
-@vertex
-fn terrain_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
-    let nx = u32(ceil(view.domain.x / view.terrain_step));
-    let cell = vi / 6u;
-    let q = QUAD[vi % 6u];
-    let xz = min((vec2<f32>(f32(cell % nx), f32(cell / nx)) + q) * view.terrain_step, view.domain.xz);
-    let p = vec3<f32>(xz.x, t3_height(view.terrain, xz.x, xz.y), xz.y);
-    let n = t3_normal(view.terrain, xz.x, xz.y);
-    var out: SurfOut;
-    out.pos = to_clip(p);
-    out.color = shade(vec3<f32>(0.32, 0.29, 0.26), n);
-    return out;
-}
-
-// ---- box walls: soil cross-section from the floor (y = 0) up to the terrain ----
-
-struct WallOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
 };
 
+fn terrain_vertex(vi: u32) -> vec3<f32> {
+    let nx = u32(ceil(view.domain.x / view.terrain_step));
+    let cell = vi / 6u;
+    let q = QUAD[vi % 6u];
+    let xz = min((vec2<f32>(f32(cell % nx), f32(cell / nx)) + q) * view.terrain_step, view.domain.xz);
+    return vec3<f32>(xz.x, t3_height(view.terrain, xz.x, xz.y), xz.y);
+}
+
 @vertex
-fn wall_vs(@builtin(vertex_index) vi: u32) -> WallOut {
+fn terrain_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
+    let p = terrain_vertex(vi);
+    var out: SurfOut;
+    out.pos = to_clip(p);
+    out.world = p;
+    out.normal = t3_normal(view.terrain, p.x, p.z);
+    return out;
+}
+
+@fragment
+fn terrain_fs(in: SurfOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(shade_ground(vec3<f32>(0.30, 0.27, 0.24), normalize(in.normal), in.world), 1.0);
+}
+
+fn wall_vertex(vi: u32, n: ptr<function, vec3<f32>>) -> vec3<f32> {
     // 4 walls × N segments × 6 vertices. Wall order: z = 0, z = D, x = 0, x = W.
     let segs = u32(ceil(max(view.domain.x, view.domain.z) / view.terrain_step));
     let wall = vi / (segs * 6u);
@@ -107,16 +168,21 @@ fn wall_vs(@builtin(vertex_index) vi: u32) -> WallOut {
     }
     let s = min((f32(k) + q.x) * view.terrain_step, along);
     var xz: vec2<f32>;
-    var n: vec3<f32>;
     switch wall {
-        case 0u: { xz = vec2<f32>(s, 0.0); n = vec3<f32>(0.0, 0.0, -1.0); }
-        case 1u: { xz = vec2<f32>(s, view.domain.z); n = vec3<f32>(0.0, 0.0, 1.0); }
-        case 2u: { xz = vec2<f32>(0.0, s); n = vec3<f32>(-1.0, 0.0, 0.0); }
-        default: { xz = vec2<f32>(view.domain.x, s); n = vec3<f32>(1.0, 0.0, 0.0); }
+        case 0u: { xz = vec2<f32>(s, 0.0); *n = vec3<f32>(0.0, 0.0, -1.0); }
+        case 1u: { xz = vec2<f32>(s, view.domain.z); *n = vec3<f32>(0.0, 0.0, 1.0); }
+        case 2u: { xz = vec2<f32>(0.0, s); *n = vec3<f32>(-1.0, 0.0, 0.0); }
+        default: { xz = vec2<f32>(view.domain.x, s); *n = vec3<f32>(1.0, 0.0, 0.0); }
     }
     let top = t3_height(view.terrain, xz.x, xz.y);
-    let p = vec3<f32>(xz.x, q.y * top, xz.y);
-    var out: WallOut;
+    return vec3<f32>(xz.x, q.y * top, xz.y);
+}
+
+@vertex
+fn wall_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
+    var n: vec3<f32>;
+    let p = wall_vertex(vi, &n);
+    var out: SurfOut;
     out.pos = to_clip(p);
     out.world = p;
     out.normal = n;
@@ -124,31 +190,55 @@ fn wall_vs(@builtin(vertex_index) vi: u32) -> WallOut {
 }
 
 @fragment
-fn wall_fs(in: WallOut) -> @location(0) vec4<f32> {
+fn wall_fs(in: SurfOut) -> @location(0) vec4<f32> {
     // Soil strata, faded out as the stripes approach pixel size (prevents moiré).
     let phase = in.world.y * 2.2 + 0.4 * sin(in.world.x * 0.7 + in.world.z * 0.9);
     let aa = clamp(1.0 - fwidth(phase) / 1.5, 0.0, 1.0);
     let strata = 0.5 + 0.5 * aa * sin(phase);
-    let base = mix(vec3<f32>(0.27, 0.22, 0.18), vec3<f32>(0.38, 0.32, 0.26), strata);
-    return vec4<f32>(shade(base, in.normal), 1.0);
+    // Darker towards the bottom of the box: reads as depth in the cutaway.
+    let depth_tint = mix(0.6, 1.0, clamp(in.world.y / 6.0, 0.0, 1.0));
+    let base = mix(vec3<f32>(0.24, 0.19, 0.15), vec3<f32>(0.36, 0.30, 0.24), strata) * depth_tint;
+    return vec4<f32>(shade_ground(base, in.normal, in.world), 1.0);
 }
 
-@fragment
-fn color_fs(in: SurfOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+// ---- shadow pass (depth only, from the sun) ---------------------------------------------
+
+@vertex
+fn shadow_terrain_vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return to_light_clip(terrain_vertex(vi));
 }
 
-// ---- snow particles: camera-facing sphere imposters ---------------------------
+@vertex
+fn shadow_wall_vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    var n: vec3<f32>;
+    return to_light_clip(wall_vertex(vi, &n));
+}
+
+@vertex
+fn shadow_particle_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> {
+    let p = particles[ii];
+    if p.material == DEAD {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    let c = QUAD[vi] * 2.0 - 1.0;
+    let r = 0.5 * view.point_size;
+    let lr = normalize(view.light_right_s);
+    let lu = normalize(view.light_up_s);
+    return to_light_clip(p.x + (lr * c.x + lu * c.y) * r);
+}
+
+// ---- particles → eye depth + albedo --------------------------------------------------
 
 struct PtOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local: vec2<f32>,
     @location(1) albedo: vec3<f32>,
+    @location(2) eye_depth: f32,
 };
 
 const LAYER_COLORS = array<vec3<f32>, 3>(
-    vec3<f32>(0.72, 0.78, 0.88),  // base
-    vec3<f32>(0.80, 0.46, 0.74),  // weak layer
+    vec3<f32>(0.80, 0.84, 0.92),  // base: dense, slightly blue
+    vec3<f32>(0.82, 0.50, 0.76),  // weak layer: highlighted
     vec3<f32>(0.97, 0.98, 1.00),  // slab
 );
 
@@ -159,7 +249,7 @@ fn particle_albedo(p: Particle3) -> vec3<f32> {
             return mix(vec3<f32>(0.25, 0.45, 0.85), vec3<f32>(1.0, 0.55, 0.15), t);
         }
         case 2u: {
-            let base = vec3<f32>(0.88, 0.9, 0.93);
+            let base = vec3<f32>(0.9, 0.92, 0.95);
             let compaction = clamp((materials[p.material].alpha0 - p.alpha) / 0.05, 0.0, 1.0);
             let c = mix(base, vec3<f32>(0.15, 0.35, 0.9), compaction);
             return mix(c, vec3<f32>(0.9, 0.12, 0.08), p.damage);
@@ -183,16 +273,193 @@ fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Pt
     out.pos = to_clip(p.x + (view.right * c.x + view.up * c.y) * r);
     out.local = c;
     out.albedo = particle_albedo(p);
+    out.eye_depth = dot(p.x - view.look_at, view.eye);
     return out;
 }
 
+struct PtFrag {
+    @location(0) eye_depth: f32,
+    @location(1) albedo: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
 @fragment
-fn pt_fs(in: PtOut) -> @location(0) vec4<f32> {
+fn pt_fs(in: PtOut) -> PtFrag {
     let r2 = dot(in.local, in.local);
     if r2 > 1.0 {
         discard;
     }
-    // Sphere normal in camera space → world.
-    let n = view.right * in.local.x + view.up * in.local.y + view.eye * sqrt(1.0 - r2);
-    return vec4<f32>(shade(in.albedo, n) * 1.15, 1.0);
+    // Sphere imposter: the visible point is closer to the eye than the centre.
+    let e = in.eye_depth + 0.5 * view.point_size * sqrt(1.0 - r2);
+    var out: PtFrag;
+    out.eye_depth = e;
+    out.albedo = vec4<f32>(in.albedo, 1.0);
+    out.depth = 0.5 - e / (4.0 * view.radius);
+    return out;
+}
+
+// ---- bilateral blur of the eye depth --------------------------------------------------
+
+fn is_snow(d: f32) -> bool {
+    return d > NO_SNOW * 0.5;
+}
+
+fn blur(coord: vec2<i32>, dir: vec2<i32>) -> f32 {
+    let center = textureLoad(tex_blur_in, coord, 0).r;
+    if !is_snow(center) {
+        return NO_SNOW;
+    }
+    let size = vec2<i32>(textureDimensions(tex_blur_in));
+    let radius_px = clamp(view.blur_world * view.px_per_m, 1.0, 32.0);
+    // At most ~17 taps per direction; the tap spacing grows with the radius.
+    let step = max(1, i32(ceil(radius_px / 8.0)));
+    let n = i32(radius_px) / step;
+    let sigma_px = radius_px * 0.5;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var k = -n; k <= n; k++) {
+        let c = clamp(coord + dir * (k * step), vec2<i32>(0), size - 1);
+        let d = textureLoad(tex_blur_in, c, 0).r;
+        if !is_snow(d) {
+            continue;
+        }
+        let x = f32(k * step) / sigma_px;
+        let dz = (d - center) / view.depth_sigma;
+        let w = exp(-0.5 * (x * x + dz * dz));
+        sum += w * d;
+        wsum += w;
+    }
+    return sum / max(wsum, 1e-6);
+}
+
+@fragment
+fn blur_h_fs(in: FsOut) -> @location(0) f32 {
+    return blur(vec2<i32>(in.pos.xy), vec2<i32>(1, 0));
+}
+
+@fragment
+fn blur_v_fs(in: FsOut) -> @location(0) f32 {
+    return blur(vec2<i32>(in.pos.xy), vec2<i32>(0, 1));
+}
+
+// ---- composite: shaded snow surface -----------------------------------------------------
+
+fn surface_point(coord: vec2<i32>, e: f32) -> vec3<f32> {
+    let ndc = vec2<f32>((f32(coord.x) + 0.5) / view.res_x * 2.0 - 1.0, 1.0 - (f32(coord.y) + 0.5) / view.res_y * 2.0);
+    return view.look_at + view.right * (ndc.x * view.half_w) + view.up * (ndc.y * view.half_h) + view.eye * e;
+}
+
+fn smooth_depth(coord: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(tex_depth_smooth));
+    return textureLoad(tex_depth_smooth, clamp(coord, vec2<i32>(0), size - 1), 0).r;
+}
+
+/// Surface normal from neighbouring smoothed depths. On each axis it uses the side with the
+/// smaller depth jump so silhouettes don't smear; missing neighbours count as a huge jump.
+fn surface_normal(coord: vec2<i32>, e: f32) -> vec3<f32> {
+    let p = surface_point(coord, e);
+    let ex1 = smooth_depth(coord + vec2<i32>(1, 0));
+    let ex0 = smooth_depth(coord - vec2<i32>(1, 0));
+    let ey1 = smooth_depth(coord + vec2<i32>(0, 1));
+    let ey0 = smooth_depth(coord - vec2<i32>(0, 1));
+    let jx1 = select(1e9, abs(ex1 - e), is_snow(ex1));
+    let jx0 = select(1e9, abs(ex0 - e), is_snow(ex0));
+    let jy1 = select(1e9, abs(ey1 - e), is_snow(ey1));
+    let jy0 = select(1e9, abs(ey0 - e), is_snow(ey0));
+    var dx = view.right;
+    if jx1 < jx0 && jx1 < 1e8 {
+        dx = surface_point(coord + vec2<i32>(1, 0), ex1) - p;
+    } else if jx0 < 1e8 {
+        dx = p - surface_point(coord - vec2<i32>(1, 0), ex0);
+    }
+    // Screen y grows downwards: build dy pointing "up" so (dx, dy, eye) is right-handed.
+    var dy = view.up;
+    if jy1 < jy0 && jy1 < 1e8 {
+        dy = p - surface_point(coord + vec2<i32>(0, 1), ey1);
+    } else if jy0 < 1e8 {
+        dy = surface_point(coord - vec2<i32>(0, 1), ey0) - p;
+    }
+    var n = normalize(cross(dx, dy));
+    if dot(n, view.eye) < 0.0 {
+        n = -n;
+    }
+    return n;
+}
+
+fn hash3(p: vec3<f32>) -> f32 {
+    let q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    let r = q + dot(q, q.yxz + 33.33);
+    return fract((r.x + r.y) * r.z);
+}
+
+@fragment
+fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(in.pos.xy);
+    if !is_snow(textureLoad(tex_depth_raw, coord, 0).r) {
+        discard;
+    }
+    let e = smooth_depth(coord);
+    let p = surface_point(coord, e);
+    let n = surface_normal(coord, e);
+    let albedo = textureLoad(tex_albedo, coord, 0).rgb;
+
+    let vis = sun_visibility(p, n);
+    let ndl = dot(n, view.light);
+    // Wrap lighting approximates light scattering through the snow.
+    let wrap = 0.45;
+    let diffuse = max((ndl + wrap) / (1.0 + wrap), 0.0) * vis;
+    // Shadowed snow is lit by the blue sky and glows slightly blue from scattering.
+    let sky = SKY * (0.55 + 0.45 * n.y);
+    let scatter = vec3<f32>(0.70, 0.82, 1.0) * 0.18 * (1.0 - vis * max(ndl, 0.0));
+    var c = albedo * (SUN * 1.9 * diffuse + sky * 0.75 + scatter);
+
+    // Broad soft highlight + sparse sparkle glints (ice crystals catching the sun).
+    let h = normalize(view.light + view.eye);
+    let ndh = max(dot(n, h), 0.0);
+    c += SUN * 0.25 * pow(ndh, 40.0) * vis;
+    if hash3(floor(p * 30.0)) > 0.997 && ndh > 0.9 && vis > 0.5 {
+        c += SUN * 2.5 * smoothstep(0.9, 1.0, ndh);
+    }
+    return vec4<f32>(tonemap(c), 1.0);
+}
+
+// ---- powder cloud -------------------------------------------------------------------------
+
+struct PowderOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+const POWDER_STRIDE: u32 = 4u; // must match render3.rs
+
+@vertex
+fn powder_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PowderOut {
+    var out: PowderOut;
+    out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    // Only every POWDER_STRIDE-th particle emits powder (fill rate), and only when moving fast.
+    let p = particles[ii * POWDER_STRIDE];
+    let speed = length(p.v);
+    if p.material == DEAD || speed < view.powder_speed {
+        return out;
+    }
+    let c = QUAD[vi] * 2.0 - 1.0;
+    // Puffs grow with speed and sit slightly behind and above the particle.
+    let r = clamp(0.12 * speed, 0.4, 2.2);
+    let center = p.x - p.v * 0.05 + vec3<f32>(0.0, 0.3 * r, 0.0);
+    out.pos = to_clip(center + (view.right * c.x + view.up * c.y) * r);
+    out.local = c;
+    out.alpha = 0.22 * smoothstep(view.powder_speed, view.powder_speed * 3.0, speed);
+    return out;
+}
+
+@fragment
+fn powder_fs(in: PowderOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.local, in.local);
+    if r2 > 1.0 {
+        discard;
+    }
+    let a = in.alpha * exp(-3.0 * r2);
+    let c = tonemap(vec3<f32>(0.92, 0.95, 1.0) * (SUN * 1.2 + SKY * 0.6));
+    return vec4<f32>(c * a, a); // premultiplied alpha
 }

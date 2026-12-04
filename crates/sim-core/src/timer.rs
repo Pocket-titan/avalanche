@@ -15,6 +15,8 @@ const MAPPED: u8 = 2;
 struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// Labels of the passes recorded into this slot, in query-pair order.
+    labels: Vec<&'static str>,
     /// Bytes mapped by the last `map_async`.
     len: u64,
 }
@@ -31,6 +33,10 @@ pub struct GpuTimer {
     period_ns: f32,
     /// Most recent result: total GPU time across timed passes, in ms.
     last_ms: Option<f32>,
+    /// Most recent per-pass times (label, ms).
+    last_passes: Vec<(&'static str, f32)>,
+    /// Labels of the passes recorded so far this frame.
+    labels: Vec<&'static str>,
 }
 
 impl GpuTimer {
@@ -57,6 +63,7 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
+                labels: Vec::new(),
                 len: 0,
             })
             .collect();
@@ -69,6 +76,8 @@ impl GpuTimer {
             current: None,
             period_ns: queue.get_timestamp_period(),
             last_ms: None,
+            last_passes: Vec::new(),
+            labels: Vec::new(),
         }
     }
 
@@ -79,18 +88,25 @@ impl GpuTimer {
                 if let Ok(data) = slot.buffer.get_mapped_range(..slot.len) {
                     let ticks: &[u64] = bytemuck::cast_slice(&data);
                     self.last_ms = Some(total_ms(ticks, self.period_ns));
+                    self.last_passes = slot
+                        .labels
+                        .iter()
+                        .zip(ticks.as_chunks::<2>().0)
+                        .map(|(&l, p)| (l, total_ms(p, self.period_ns)))
+                        .collect();
                 }
                 slot.buffer.unmap();
                 slot.state.store(FREE, Ordering::Release);
             }
         }
         self.used = 0;
+        self.labels.clear();
         self.current = self.slots.iter().position(|s| s.state.load(Ordering::Acquire) == FREE);
     }
 
     /// Timestamp writes for a compute pass (None if timing is unavailable this frame).
-    pub fn compute_pass(&mut self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        let (b, e) = self.next_pair()?;
+    pub fn compute_pass(&mut self, label: &'static str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let (b, e) = self.next_pair(label)?;
         Some(wgpu::ComputePassTimestampWrites {
             query_set: &self.query_set,
             beginning_of_pass_write_index: Some(b),
@@ -99,8 +115,8 @@ impl GpuTimer {
     }
 
     /// Timestamp writes for a render pass (None if timing is unavailable this frame).
-    pub fn render_pass(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        let (b, e) = self.next_pair()?;
+    pub fn render_pass(&mut self, label: &'static str) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let (b, e) = self.next_pair(label)?;
         Some(wgpu::RenderPassTimestampWrites {
             query_set: &self.query_set,
             beginning_of_pass_write_index: Some(b),
@@ -108,10 +124,11 @@ impl GpuTimer {
         })
     }
 
-    fn next_pair(&mut self) -> Option<(u32, u32)> {
+    fn next_pair(&mut self, label: &'static str) -> Option<(u32, u32)> {
         if self.current.is_none() || self.used >= self.max_passes {
             return None;
         }
+        self.labels.push(label);
         let i = self.used;
         self.used += 1;
         Some((i * 2, i * 2 + 1))
@@ -136,6 +153,7 @@ impl GpuTimer {
         }
         let slot = &mut self.slots[i];
         slot.len = self.used as u64 * 16;
+        slot.labels = std::mem::take(&mut self.labels);
         slot.state.store(PENDING, Ordering::Release);
         let state = slot.state.clone();
         slot.buffer.slice(..slot.len).map_async(wgpu::MapMode::Read, move |res| {
@@ -145,6 +163,17 @@ impl GpuTimer {
 
     pub fn last_ms(&self) -> Option<f32> {
         self.last_ms
+    }
+
+    /// Per-pass GPU times of the most recent measured frame.
+    pub fn last_passes(&self) -> &[(&'static str, f32)] {
+        &self.last_passes
+    }
+
+    /// Summed time of passes with this label (e.g. "sim").
+    pub fn pass_ms(&self, label: &str) -> Option<f32> {
+        let v: Vec<f32> = self.last_passes.iter().filter(|(l, _)| *l == label).map(|(_, ms)| *ms).collect();
+        (!v.is_empty()).then(|| v.iter().sum())
     }
 }
 

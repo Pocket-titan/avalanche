@@ -177,6 +177,8 @@ macro_rules! impl_solver_ops {
 impl_solver_ops!(Solver, |g: &[u32; 2]| [g[0], g[1], 1]);
 impl_solver_ops!(Solver3, |g: &[u32; 3]| *g);
 
+// Only one World exists at a time, so the size difference between variants doesn't matter.
+#[allow(clippy::large_enum_variant)]
 enum World {
     Two { solver: Solver, renderer: Renderer, camera: Camera, pending: Vec<CutSegment> },
     Three { solver: Solver3, renderer: Renderer3, camera: Camera3, pending: Vec<CutSegment3> },
@@ -253,7 +255,7 @@ impl Simulator {
         let presenter = Presenter::new(&ctx, surface, width, height)?;
         let (config2, config3) = (SceneConfig::default(), Scene3Config::default());
         let world = Self::build_world(&ctx, &presenter, dim, &config2, &config3, ColorMode::default());
-        let timer = ctx.timestamps.then(|| GpuTimer::new(&ctx.device, &ctx.queue, 4));
+        let timer = ctx.timestamps.then(|| GpuTimer::new(&ctx.device, &ctx.queue, 10));
         Ok(Self {
             ctx,
             presenter,
@@ -265,7 +267,7 @@ impl Simulator {
             pending_reset: false,
             color_mode: ColorMode::default(),
             max_substeps: 160,
-            gpu_budget_ms: 12.0,
+            gpu_budget_ms: 14.0,
             ms_per_substep: 0.0,
             time_scale: 1.0,
             accumulator: 0.0,
@@ -510,9 +512,9 @@ impl Simulator {
         if self.last_substeps == 0 {
             return;
         }
-        // Prefer GPU timestamps (all passes, so slightly conservative); otherwise use the
-        // real frame time, which bounds the GPU time from above when GPU-bound.
-        let gpu = self.timer.as_ref().and_then(|t| t.last_ms());
+        // Prefer the simulation pass's GPU time; otherwise use the real frame time, which
+        // bounds the GPU time from above when GPU-bound.
+        let gpu = self.timer.as_ref().and_then(|t| t.pass_ms("sim"));
         let sample = gpu.unwrap_or(dt * 1e3) / self.last_substeps as f32;
         self.ms_per_substep =
             if self.ms_per_substep == 0.0 { sample } else { 0.9 * self.ms_per_substep + 0.1 * sample };
@@ -522,7 +524,23 @@ impl Simulator {
         if self.ms_per_substep <= 0.0 {
             return 4; // be cautious until the first measurement arrives
         }
-        ((self.gpu_budget_ms / self.ms_per_substep) as u32).clamp(1, self.max_substeps)
+        // Simulation gets what's left of the budget after rendering (at least a third).
+        let render = self.timer.as_ref().map_or(0.0, |t| t.last_ms().unwrap_or(0.0) - t.pass_ms("sim").unwrap_or(0.0));
+        let budget = (self.gpu_budget_ms - render).max(self.gpu_budget_ms / 3.0);
+        ((budget / self.ms_per_substep) as u32).clamp(1, self.max_substeps)
+    }
+
+    /// Per-pass GPU times of the last measured frame, e.g. "sim 4.1 · shadow 0.9 · …".
+    pub fn gpu_breakdown(&self) -> String {
+        let Some(t) = &self.timer else { return String::new() };
+        let mut merged: Vec<(&str, f32)> = Vec::new();
+        for &(l, ms) in t.last_passes() {
+            match merged.iter_mut().find(|(m, _)| *m == l) {
+                Some(e) => e.1 += ms,
+                None => merged.push((l, ms)),
+            }
+        }
+        merged.iter().map(|(l, ms)| format!("{l} {ms:.1}")).collect::<Vec<_>>().join(" · ")
     }
 
     /// Number of substeps to run for `dt` real seconds (fixed solver dt, accumulated).
@@ -604,15 +622,16 @@ impl Simulator {
         solver.record_stats(&mut encoder);
 
         let size = self.size();
-        let ts = self.timer.as_mut().and_then(|t| t.render_pass());
         match &mut self.world {
             World::Two { solver, renderer, camera, .. } => {
+                let ts = self.timer.as_mut().and_then(|t| t.render_pass("render"));
                 renderer.prepare(&self.ctx.queue, size, camera, solver);
                 renderer.draw(&mut encoder, &view, solver, ts);
             }
             World::Three { solver, renderer, camera, .. } => {
-                renderer.prepare(&self.ctx.queue, size, camera, solver);
-                renderer.draw(&self.ctx.device, &mut encoder, &view, size, solver, ts);
+                let powder = solver.stats().is_some_and(|s| s.max_speed() > 1.5);
+                renderer.prepare(&self.ctx.queue, size, camera, solver, dt, powder);
+                renderer.draw(&self.ctx.device, &mut encoder, &view, size, solver, self.timer.as_mut());
             }
         }
 

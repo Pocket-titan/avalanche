@@ -217,6 +217,12 @@ impl Simulator {
         }
     }
 
+    /// Per-pass GPU times of the last measured frame (empty without timestamp support).
+    #[wasm_bindgen(js_name = gpuBreakdown)]
+    pub fn gpu_breakdown(&self) -> String {
+        self.inner.gpu_breakdown()
+    }
+
     #[wasm_bindgen(js_name = adapterName)]
     pub fn adapter_name(&self) -> String {
         let info = self.inner.adapter_info();

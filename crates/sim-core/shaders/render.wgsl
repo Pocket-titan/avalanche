@@ -43,9 +43,11 @@ fn bg_fs(in: BgOut) -> @location(0) vec4<f32> {
     var col = mix(vec3<f32>(0.78, 0.86, 0.95), vec3<f32>(0.18, 0.36, 0.68), clamp(in.uv.y, 0.0, 1.0));
 
     let d = terrain_sdf(view.terrain, world);
+    // Derivatives must be taken in uniform control flow (outside the branch).
+    let phase = world.y * 2.2 + world.x * 0.15;
+    let strata_aa = clamp(1.0 - fwidth(phase) / 1.5, 0.0, 1.0);
     if d < 0.0 {
-        let phase = world.y * 2.2 + world.x * 0.15;
-        let strata = 0.5 + 0.5 * clamp(1.0 - fwidth(phase) / 1.5, 0.0, 1.0) * sin(phase);
+        let strata = 0.5 + 0.5 * strata_aa * sin(phase);
         col = mix(vec3<f32>(0.20, 0.18, 0.17), vec3<f32>(0.27, 0.24, 0.22), strata);
         // Darker rim along the surface.
         col *= mix(0.7, 1.0, smoothstep(0.0, 0.4, -d));

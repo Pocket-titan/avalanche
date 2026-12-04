@@ -248,11 +248,32 @@ Visual fixes:
 - Soil strata stripes fade out as they approach pixel size (`fwidth`), so they can't alias.
 - Picking uses the undeformed snow surface, so cutting debris after a release is approximate.
 
-### Phase 4 — Visuals
-- [ ] Isometric diorama box with strata cutaway walls.
-- [ ] Terrain shading, sky/sun, shadows.
-- [ ] Screen-space snow surface + snow material.
-- [ ] Powder cloud.
+### Phase 4 — Visuals ✅ (first pass)
+- [x] Isometric diorama box: soil walls with anti-aliased strata, darker towards the box floor;
+      the snowpack layers read on the cut faces.
+- [x] Terrain shading, sky gradient, sun + sky ambient, **shadow map** (2048², 3×3 PCF) on
+      terrain, walls and snow.
+- [x] **Screen-space snow surface:** sphere imposters → eye depth (R32F) + albedo, two-pass
+      bilateral blur (constant pixel radius thanks to the orthographic camera), normals
+      reconstructed from the smoothed depth.
+- [x] Snow material: wrap lighting (cheap subsurface look), blue-tinted shadow/scatter, soft
+      highlight, sparse sparkle glints, ACES tone curve.
+- [x] Powder cloud: soft premultiplied puffs from every 4th particle above 1.5 m/s; the pass is
+      skipped entirely when nothing moves.
+- [x] Per-pass GPU timing in the stats panel (`sim · shadow · scene · particles · blur · composite · powder`).
+- Canvas pixel ratio capped at 1.5 (the smoothed surface doesn't need 2×).
+- WebGPU uncaptured errors are logged in the browser (Chrome rejected a derivative in
+  non-uniform control flow that naga accepted, and the 2D view silently went black).
+
+Typical frame (M5 Pro, Chrome, 1800×1143, stable 3D default): ~12.5 ms GPU = sim 3.7 + shadow 1.1 +
+scene 0.5 + particles 2.0 + blur 3.3 + composite 2.0 (+ powder ~1.6 while flowing).
+
+Follow-ups:
+- Render-scale option and half-resolution blur for integrated GPUs.
+- Snow surface at the box walls is smoothed like the top surface; a dedicated strata cutaway
+  shader would read more like a geological section.
+- Powder is a visual effect only (no suspension-layer physics).
+- Progressive path-traced "cinematic replay" remains a stretch goal.
 
 ### Phase 5 — Real terrain & polish
 - [ ] Terrain picker: choose a slope on a map. DEM sources: swissALTI3D (Switzerland, open),

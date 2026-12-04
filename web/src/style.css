@@ -17,7 +17,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; }
   border-radius: 8px;
   color: #dbe4f0;
 }
-#stats { top: 12px; left: 12px; min-width: 210px; }
+#stats { top: 12px; left: 12px; min-width: 210px; max-width: 250px; }
 #controls { top: 12px; right: 12px; width: 240px; display: flex; flex-direction: column; gap: 10px; }
 
 .title { font-weight: 600; margin-bottom: 6px; letter-spacing: 0.02em; }
@@ -70,3 +70,4 @@ button:hover { background: rgba(255, 255, 255, 0.14); }
 #settle-fill { height: 100%; width: 0; background: #8fb6ff; }
 
 label[hidden] { display: none; }
+.breakdown { grid-column: 1 / -1; text-align: left; color: #7f8ea3; font-size: 11px; }

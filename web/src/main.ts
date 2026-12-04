@@ -133,6 +133,10 @@ async function main() {
       togglePause();
     } else if (e.key === "r") {
       sim.reset();
+    } else if (e.key === "q") {
+      sim.rotateView(-1);
+    } else if (e.key === "e") {
+      sim.rotateView(1);
     }
   });
 
@@ -205,7 +209,7 @@ async function main() {
     setSlider("slope", DEFAULTS[dim].slope);
     layers.loadScenario(0);
     fillQuality(dim);
-    $("bowl-row").hidden = dim !== 3;
+    for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons"]) $(id).hidden = dim !== 3;
     $("saw-hint").textContent =
       dim === 3
         ? "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom."
@@ -213,6 +217,14 @@ async function main() {
   };
   dimension.addEventListener("change", applyDimension);
   applyDimension();
+  // View rotation and sun.
+  $("rot-left").addEventListener("click", () => sim.rotateView(-1));
+  $("rot-right").addEventListener("click", () => sim.rotateView(1));
+  $("rot-reset").addEventListener("click", () => sim.resetView());
+  const applySun = () =>
+    sim.setSun(Number($<HTMLInputElement>("sun-az").value), Number($<HTMLInputElement>("sun-el").value));
+  bindRange("sun-az", (v) => `${v.toFixed(0)}°`, applySun);
+  bindRange("sun-el", (v) => `${v.toFixed(0)}°`, applySun);
   const colorMode = $<HTMLSelectElement>("color-mode");
   colorMode.addEventListener("change", () => sim.setColorMode(Number(colorMode.value)));
 

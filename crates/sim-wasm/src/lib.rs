@@ -257,6 +257,23 @@ impl Simulator {
         self.inner.orbit(dx_px * 0.006, dy_px * 0.006);
     }
 
+    /// Rotate the 3D view by quarter turns (±1), snapped to isometric angles.
+    #[wasm_bindgen(js_name = rotateView)]
+    pub fn rotate_view(&mut self, quarter_turns: i32) {
+        self.inner.rotate_view(quarter_turns);
+    }
+
+    #[wasm_bindgen(js_name = resetView)]
+    pub fn reset_view(&mut self) {
+        self.inner.reset_view();
+    }
+
+    /// Sun direction: azimuth (0 = from downslope, 90 = from the side) and elevation, in degrees.
+    #[wasm_bindgen(js_name = setSun)]
+    pub fn set_sun(&mut self, azimuth_deg: f32, elevation_deg: f32) {
+        self.inner.set_sun(azimuth_deg, elevation_deg.clamp(2.0, 90.0));
+    }
+
     /// Zoom the 3D camera (factor < 1 zooms in).
     pub fn zoom(&mut self, factor: f32) {
         self.inner.zoom(factor);

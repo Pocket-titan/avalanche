@@ -71,6 +71,14 @@ impl Camera3 {
         self.pitch = (self.pitch + d_pitch).clamp(0.05, 1.5);
     }
 
+    /// Rotate by whole quarter turns, snapped to the nearest isometric angle.
+    pub fn rotate_quarter(&mut self, turns: i32) {
+        let q = std::f32::consts::FRAC_PI_2;
+        let offset = Self::fit([1.0; 3]).yaw.rem_euclid(q);
+        let snapped = ((self.yaw - offset) / q).round() * q + offset;
+        self.yaw = snapped + turns as f32 * q;
+    }
+
     pub fn zoom(&mut self, factor: f32) {
         self.half_height = (self.half_height * factor).clamp(1.0, 4.0 * self.radius);
     }
@@ -196,6 +204,10 @@ pub struct Renderer3 {
     time: f32,
     /// Draw the powder cloud this frame (set in `prepare`).
     powder_active: bool,
+    /// Sun azimuth (degrees; 0 = from the downslope end (+x), 90 = from the +z side).
+    pub sun_azimuth: f32,
+    /// Sun elevation above the horizon (degrees).
+    pub sun_elevation: f32,
 }
 
 fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -486,6 +498,10 @@ impl Renderer3 {
             color_mode: crate::ColorMode::default(),
             time: 0.0,
             powder_active: false,
+            // Default: onto the slope face from downslope and across, ~41° above a 42° slope
+            // (from uphill it grazed the slope at ~14° and every bump cast a long shadow).
+            sun_azimuth: 80.0,
+            sun_elevation: 53.0,
         }
     }
 
@@ -530,6 +546,12 @@ impl Renderer3 {
         self.targets.as_ref().unwrap()
     }
 
+    /// Unit vector towards the sun.
+    pub fn sun_direction(&self) -> [f32; 3] {
+        let (az, el) = (self.sun_azimuth.to_radians(), self.sun_elevation.clamp(2.0, 90.0).to_radians());
+        [el.cos() * az.cos(), el.sin(), el.cos() * az.sin()]
+    }
+
     /// Upload per-frame uniforms. `powder`: whether anything moves fast enough to emit powder.
     pub fn prepare(
         &mut self,
@@ -547,10 +569,7 @@ impl Renderer3 {
         let (right, up, eye) = cam.basis();
         let spacing = scene.config.dx / scene.config.ppc_axis as f32;
         let half_w = cam.half_height * aspect;
-        // Sun on the downslope side and a little across, shining onto the slope face: ~41°
-        // above a 42° slope (enough relief without long streaks; from the uphill side it
-        // grazed the slope at ~14° and every bump cast a long shadow).
-        let light = normalize([0.1, 0.8, 0.6]);
+        let light = self.sun_direction();
         let lr = normalize(cross([0.0, 1.0, 0.0], light));
         let lu = cross(light, lr);
         let d = scene.config.domain;

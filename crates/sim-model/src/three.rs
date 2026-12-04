@@ -76,6 +76,12 @@ pub struct Scene3Config {
     pub ground_friction: f32,
     pub bowl: f32,
     pub roughness: f32,
+    /// Spatial variability of weak-layer strength (fraction, e.g. 0.3 = up to +30%). Real weak layers
+    /// vary across a slope; cracks arrest in stronger patches, giving local releases with
+    /// irregular crowns and flanks instead of full-width ones.
+    pub weak_variability: f32,
+    /// Correlation length of that variability (m).
+    pub variability_scale: f32,
     pub cfl: f32,
     pub max_flow_speed: f32,
     pub settle_time: f32,
@@ -97,6 +103,8 @@ impl Default for Scene3Config {
             ground_friction: 2.0,
             bowl: 0.01,
             roughness: 0.15,
+            weak_variability: 0.3,
+            variability_scale: 3.0,
             cfl: 0.45,
             max_flow_speed: 25.0,
             settle_time: 2.0,
@@ -115,6 +123,20 @@ impl Scene3Config {
         SceneConfig { settle_time: self.settle_time, settle_damping: self.settle_damping, ..Default::default() }
             .controls_at(t)
     }
+}
+
+/// Smooth, deterministic random field in [-1, 1] over the slope (value noise, 2 octaves).
+pub fn strength_field(x: f32, z: f32, scale: f32) -> f32 {
+    fn noise(x: f32, z: f32) -> f32 {
+        let (ix, iz) = (x.floor(), z.floor());
+        let (fx, fz) = (x - ix, z - iz);
+        let (ux, uz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
+        let h = |a: f32, b: f32| crate::jitter(a as i32 as u32, b as i32 as u32, 7, 3) * 2.0;
+        let (a, b, c, d) = (h(ix, iz), h(ix + 1.0, iz), h(ix, iz + 1.0), h(ix + 1.0, iz + 1.0));
+        a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz
+    }
+    let (u, v) = (x / scale + 100.0, z / scale + 100.0);
+    (0.7 * noise(u, v) + 0.3 * noise(2.1 * u + 17.0, 2.1 * v + 5.0)).clamp(-1.0, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -166,6 +188,7 @@ impl Scene3 {
         let nx = ((x_hi - x_lo) / spacing) as u32;
         let nz = ((z_hi - z_lo) / spacing) as u32;
         let mut particles = Vec::new();
+        let layers_kinds = config.layers.kinds();
         for k in 0..nz {
             for i in 0..nx {
                 // Only scan the vertical band that can contain snow at this column.
@@ -190,7 +213,14 @@ impl Scene3 {
                         for (id, layer) in config.layers.iter().enumerate() {
                             top += layer.thickness;
                             if dist <= top {
-                                let alpha = layer.material.alpha0_3();
+                                let mut mat = layer.material;
+                                if layers_kinds[id].is_weak() && config.weak_variability > 0.0 {
+                                    let v = strength_field(p[0], p[2], config.variability_scale);
+                                    // Only strengthen: the weakest spots keep the calibrated strength
+                                    // (so triggering is unchanged); stronger patches arrest cracks.
+                                    mat.p0 *= 1.0 + config.weak_variability * 0.5 * (v + 1.0);
+                                }
+                                let alpha = mat.alpha0_3();
                                 particles.push(ParticleInit3 { x: p, vol0, material: id as u32, alpha });
                                 break;
                             }

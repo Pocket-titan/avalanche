@@ -234,6 +234,8 @@ pub struct Simulator {
     settled: bool,
     pub brush: Brush,
     pointer: Option<PointerState>,
+    /// Sun (azimuth, elevation) in degrees for the 3D renderer.
+    sun: (f32, f32),
 }
 
 impl Simulator {
@@ -271,6 +273,7 @@ impl Simulator {
             settled: false,
             brush: Brush::default(),
             pointer: None,
+            sun: (80.0, 53.0),
         })
     }
 
@@ -308,6 +311,9 @@ impl Simulator {
             _ => None,
         };
         self.world = Self::build_world(&self.ctx, &self.presenter, dim, &self.config2, &self.config3, self.color_mode);
+        if let World::Three { renderer, .. } = &mut self.world {
+            (renderer.sun_azimuth, renderer.sun_elevation) = self.sun;
+        }
         if let (World::Three { camera, .. }, Some(old)) = (&mut self.world, old_cam) {
             let fresh = *camera;
             *camera = Camera3 { target: fresh.target, radius: fresh.radius, ..old };
@@ -460,6 +466,30 @@ impl Simulator {
     pub fn orbit(&mut self, d_yaw: f32, d_pitch: f32) {
         if let World::Three { camera, .. } = &mut self.world {
             camera.orbit(d_yaw, d_pitch);
+        }
+    }
+
+    /// Rotate the 3D view by quarter turns (snapped to isometric angles). No-op in 2D.
+    pub fn rotate_view(&mut self, quarter_turns: i32) {
+        if let World::Three { camera, .. } = &mut self.world {
+            camera.rotate_quarter(quarter_turns);
+        }
+    }
+
+    /// Reset the 3D camera to the default isometric view. No-op in 2D.
+    pub fn reset_view(&mut self) {
+        if let World::Three { camera, solver, .. } = &mut self.world {
+            *camera = Camera3::fit(solver.scene.config.domain);
+        }
+    }
+
+    /// Sun direction for the 3D view: azimuth (0 = from downslope, 90 = from the side) and
+    /// elevation above the horizon, in degrees. Kept across rebuilds.
+    pub fn set_sun(&mut self, azimuth_deg: f32, elevation_deg: f32) {
+        self.sun = (azimuth_deg, elevation_deg);
+        if let World::Three { renderer, .. } = &mut self.world {
+            renderer.sun_azimuth = azimuth_deg;
+            renderer.sun_elevation = elevation_deg;
         }
     }
 

@@ -85,6 +85,19 @@
       </label>
 
       <div class="section">View</div>
+      <div class="buttons" id="view-buttons">
+        <button id="rot-left" title="Rotate 90° left (Q)">⟲ 90°</button>
+        <button id="rot-reset" title="Reset view">Reset view</button>
+        <button id="rot-right" title="Rotate 90° right (E)">90° ⟳</button>
+      </div>
+      <label id="sun-az-row">
+        <span class="row">Sun direction <output id="sun-az-value"></output></span>
+        <input id="sun-az" type="range" min="-180" max="180" step="1" value="80" />
+      </label>
+      <label id="sun-el-row">
+        <span class="row">Sun height <output id="sun-el-value"></output></span>
+        <input id="sun-el" type="range" min="5" max="85" step="1" value="53" />
+      </label>
       <label>
         <span class="row">Colour</span>
         <select id="color-mode">

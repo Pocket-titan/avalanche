@@ -428,7 +428,10 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
         if len > 0.0 {
             let g = |z: f32| [x0, terrain.height(x0, z), z];
             // A segment across the slope with lateral radius L/2 removes a band ≈ L long.
-            let seg = CutSegment3::new(g(0.0), g(d), 0.5 * len, f32::INFINITY, weak_mask);
+            // PST3_WIDTH limits it to a centred part of the slope width (local trigger).
+            let w: f32 = std::env::var("PST3_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let (z0, z1) = (0.5 * (d - w), 0.5 * (d + w));
+            let seg = CutSegment3::new(g(z0), g(z1), 0.5 * len, f32::INFINITY, weak_mask);
             let mut enc = ctx.device.create_command_encoder(&Default::default());
             solver.record_cut(&ctx.queue, &mut enc, &[seg]);
             ctx.queue.submit(Some(enc.finish()));
@@ -436,6 +439,30 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
         let mut tt = config.settle_time;
         advance3(&mut solver, &mut tt, 4.0);
         let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+        if std::env::var("PST3_WIDTH").is_ok() {
+            // Lateral extent of the release: moving slab fraction near the walls vs the centre.
+            let parts = solver.read_particles(&ctx.device, &ctx.queue);
+            let slab_ids: Vec<u32> = config
+                .layers
+                .roles()
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| **r == sim_model::Role::Slab)
+                .map(|(i, _)| i as u32)
+                .collect();
+            let frac = |zlo: f32, zhi: f32| {
+                let sel: Vec<_> =
+                    parts.iter().filter(|p| slab_ids.contains(&p.material) && p.x[2] >= zlo && p.x[2] < zhi).collect();
+                let mv = sel.iter().filter(|p| (p.v[0].powi(2) + p.v[1].powi(2) + p.v[2].powi(2)).sqrt() > 0.5).count();
+                100.0 * mv as f32 / sel.len().max(1) as f32
+            };
+            println!(
+                "   moving by width: edges {:.0}% / {:.0}%, centre {:.0}%",
+                frac(0.0, 2.5),
+                frac(d - 2.5, d),
+                frac(0.5 * d - 1.5, 0.5 * d + 1.5)
+            );
+        }
         if std::env::var("PST3_PROBE").is_ok() && len == 2.0 {
             let parts = solver.read_particles(&ctx.device, &ctx.queue);
             let weak: Vec<_> = parts.iter().filter(|p| p.material == CLASSIC_WEAK).collect();

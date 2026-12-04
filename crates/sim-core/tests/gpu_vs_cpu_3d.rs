@@ -35,7 +35,7 @@ fn small_scene(weak_p0: f32) -> Scene3 {
 }
 
 fn run_both(ctx: &GpuContext, gpu: &mut Solver3, cpu: &mut RefSolver3, t: &mut f32, steps: u32) {
-    let (cfg, dt) = (gpu.scene.config, gpu.scene.dt);
+    let (cfg, dt) = (gpu.scene.config.clone(), gpu.scene.dt);
     let mut done = 0;
     while done < steps {
         let n = 32.min(steps - done);
@@ -89,7 +89,7 @@ fn gpu3_matches_cpu3_reference() {
     assert!(dx < 1e-3 && dv < 1e-2);
 
     // Saw through the weak layer across the slope.
-    let tr = scene.terrain;
+    let tr = scene.terrain.clone();
     let x0 = 3.0;
     let ground = |x: f32, z: f32| [x, tr.height(x, z), z];
     let seg = CutSegment3::new(ground(x0, 0.0), ground(x0, 3.0), 0.6, f32::INFINITY, WEAK_MASK);
@@ -115,7 +115,7 @@ fn gpu3_matches_cpu3_reference() {
 
 /// CPU mirror of cut3d.wgsl.
 fn cpu_cut(cpu: &mut RefSolver3, scene: &Scene3, seg: &CutSegment3) {
-    let t = scene.terrain;
+    let t = &scene.terrain;
     let total = scene.config.total_thickness();
     for p in &mut cpu.particles {
         if p.material == material_id::DEAD || seg.material_mask & (1 << p.material) == 0 {
@@ -151,7 +151,7 @@ fn explosive_makes_a_crater_and_kicks_snow() {
     let Some(ctx) = gpu() else { return };
     let scene = small_scene(12.0e3);
     let solver = Solver3::new(&ctx.device, scene.clone());
-    let t = scene.terrain;
+    let t = scene.terrain.clone();
     let total = scene.config.total_thickness();
     let (x, z) = (4.0, 1.5);
     let n = t.normal(x, z);
@@ -164,4 +164,38 @@ fn explosive_makes_a_crater_and_kicks_snow() {
     let kicked = parts.iter().filter(|p| p.v.iter().map(|c| c * c).sum::<f32>().sqrt() > 1.0).count();
     eprintln!("explosive: {dead} removed, {kicked} kicked > 1 m/s");
     assert!(dead > 100 && kicked > 100);
+}
+
+#[test]
+fn gpu3_matches_cpu3_on_heightmap_terrain() {
+    use sim_model::three::ElevationPatch;
+    use std::sync::Arc;
+    let Some(ctx) = gpu() else { return };
+    // A 200 m × 60 m patch: 38° slope with a lateral spur and a runout, sampled every 5 m.
+    let (nx, nz, spacing) = (41u32, 13u32, 5.0f32);
+    let heights = (0..nz)
+        .flat_map(|k| (0..nx).map(move |i| (i as f32 * spacing, k as f32 * spacing)))
+        .map(|(x, z)| {
+            let slope = 0.78 * (120.0 - x).max(0.0);
+            slope + 6.0 * (-(z - 30.0).powi(2) / 200.0).exp() * (x / 200.0)
+        })
+        .collect();
+    let patch = ElevationPatch { nx, nz, spacing, heights };
+    let mut config = Scene3Config { domain: [10.0, 10.0, 3.0], settle_time: 0.3, ..Default::default() };
+    let (hm, height) = patch.fit(config.domain[0], config.domain[2], 1.0, 4.0);
+    config.domain[1] = height;
+    config.heightmap = Some(Arc::new(hm));
+    let scene = Scene3::build(config);
+    assert!(scene.particles.len() > 1000, "{} particles", scene.particles.len());
+    let mut gpu = Solver3::new(&ctx.device, scene.clone());
+    let mut cpu = RefSolver3::new(&scene);
+    let mut t = 0.0;
+    let steps = (scene.config.settle_time / scene.dt).ceil() as u32 + 100;
+    run_both(&ctx, &mut gpu, &mut cpu, &mut t, steps);
+    let (dx, dv, _) = compare(&gpu.read_particles(&ctx.device, &ctx.queue), &cpu);
+    eprintln!(
+        "heightmap terrain, {} particles, {steps} steps: max |dx| = {dx:.2e} m, max |dv| = {dv:.2e} m/s",
+        scene.particles.len()
+    );
+    assert!(dx < 2e-3 && dv < 5e-2);
 }

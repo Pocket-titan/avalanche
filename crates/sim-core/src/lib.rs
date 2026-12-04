@@ -374,7 +374,7 @@ impl Simulator {
                 World::Two { solver, renderer, camera, pending: Vec::new() }
             }
             Dim::Three => {
-                let solver = Solver3::new(&ctx.device, Scene3::build(*config3));
+                let solver = Solver3::new(&ctx.device, Scene3::build(config3.clone()));
                 let mut renderer = Renderer3::new(&ctx.device, format, &solver);
                 renderer.color_mode = color_mode;
                 World::Three { solver, renderer, camera: Camera3::fit(config3.domain), pending: Vec::new() }
@@ -426,7 +426,7 @@ impl Simulator {
     }
 
     pub fn config3(&self) -> Scene3Config {
-        self.config3
+        self.config3.clone()
     }
 
     /// Set the 2D configuration (rebuilds if the 2D world is active and it changed).
@@ -877,7 +877,7 @@ impl Simulator {
             return;
         }
         let frame_dt = substeps as f32 * solver.scene.dt;
-        let terrain = solver.scene.terrain;
+        let terrain = solver.scene.terrain.clone();
         if let Some(sk) = &mut self.skier
             && !sk.recording
             && frame_dt > 0.0

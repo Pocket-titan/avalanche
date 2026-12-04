@@ -391,8 +391,8 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     let sc = sim_model::Scenario::from_u8(scenario).expect("scenario id 0..3");
     config.layers = sc.snowpack(0.75, weak_p0_kpa * 1e3);
     let weak_mask = config.layers.weak_mask();
-    let mut solver = Solver3::new(&ctx.device, Scene3::build(config));
-    let terrain = solver.scene.terrain;
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let terrain = solver.scene.terrain.clone();
     let dt = solver.scene.dt;
     let advance3 = |solver: &mut Solver3, t: &mut f32, seconds: f32| {
         let mut remaining = (seconds / dt).round() as u32;

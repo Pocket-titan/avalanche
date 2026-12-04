@@ -267,7 +267,7 @@ impl RefSolver3 {
             dt: scene.dt as f64,
             mats: scene.config.layers.iter().map(|l| MatConst::from3(&l.material)).collect(),
             friction: scene.config.ground_friction as f64,
-            terrain: scene.terrain,
+            terrain: scene.terrain.clone(),
             grid_m: vec![0.0; n],
             grid_mv: vec![[0.0; 3]; n],
         }

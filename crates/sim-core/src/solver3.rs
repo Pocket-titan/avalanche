@@ -6,7 +6,8 @@ use sim_model::{Controls, GRAVITY, Role, SnowMaterial};
 use crate::readback::ReadbackRing;
 use crate::shader;
 use crate::solver::{
-    GpuStats, MAX_SEGMENTS, MOVING_SPEED, bind, materials_for, pack_color, pipelines_for_module, storage, uniform,
+    GpuStats, MAX_SEGMENTS, MOVING_SPEED, bind, bind_at, materials_for, pack_color, pipelines_for_module, storage,
+    uniform,
 };
 use crate::timer::GpuTimer;
 
@@ -96,11 +97,15 @@ pub struct GpuTerrain3 {
     pub rough: f32,
     pub rough_kx: f32,
     pub rough_kz: f32,
-    pub _pad: [f32; 3],
+    /// Heightmap cell size (m); 0 = analytic terrain.
+    pub hm_cell: f32,
+    /// Heightmap dimensions (stored as f32, exact for any realistic size).
+    pub hm_nx: f32,
+    pub hm_nz: f32,
 }
 
-impl From<Terrain3> for GpuTerrain3 {
-    fn from(t: Terrain3) -> Self {
+impl From<&Terrain3> for GpuTerrain3 {
+    fn from(t: &Terrain3) -> Self {
         Self {
             slope_tan: t.slope_tan,
             x_toe: t.x_toe,
@@ -111,7 +116,9 @@ impl From<Terrain3> for GpuTerrain3 {
             rough: t.rough,
             rough_kx: t.rough_kx,
             rough_kz: t.rough_kz,
-            _pad: [0.0; 3],
+            hm_cell: t.heightmap.as_ref().map_or(0.0, |h| h.cell),
+            hm_nx: t.heightmap.as_ref().map_or(0.0, |h| h.nx as f32),
+            hm_nz: t.heightmap.as_ref().map_or(0.0, |h| h.nz as f32),
         }
     }
 }
@@ -233,6 +240,8 @@ pub struct Solver3 {
     pub num_particles: u32,
     pub particles: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    /// Real-terrain heights (one placeholder value when the terrain is analytic).
+    pub heightmap: wgpu::Buffer,
     snapshot: wgpu::Buffer,
     params: SimParams3,
     params_buffer: wgpu::Buffer,
@@ -285,6 +294,8 @@ impl Solver3 {
         let snapshot = init("particles3 snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
         let mats = materials_for(&scene.config.layers, GpuMaterial3::new);
         let materials = init("materials3", bytemuck::cast_slice(&mats), U::STORAGE);
+        let hm_data: Vec<f32> = scene.terrain.heightmap.as_ref().map_or_else(|| vec![0.0], |h| h.heights.clone());
+        let heightmap = init("heightmap", bytemuck::cast_slice(&hm_data), U::STORAGE);
 
         let params = SimParams3 {
             grid,
@@ -297,7 +308,7 @@ impl Solver3 {
             friction: scene.config.ground_friction,
             damping: 1.0,
             plastic: 1,
-            terrain: scene.terrain.into(),
+            terrain: (&scene.terrain).into(),
         };
         let params_buffer = init("sim params3", bytemuck::bytes_of(&params), U::UNIFORM | U::COPY_DST);
         let grid_fixed = empty("grid3 fixed-point", grid_nodes * 16, U::STORAGE);
@@ -309,11 +320,30 @@ impl Solver3 {
             device,
             "mpm3d.wgsl",
             &module,
-            &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, true), storage(5, false)],
+            &[
+                uniform(0),
+                storage(1, false),
+                storage(2, false),
+                storage(3, false),
+                storage(4, true),
+                storage(5, false),
+                storage(15, true),
+            ],
             &["p2g", "grid_update", "g2p", "g2p2g"],
         );
-        let mpm_group =
-            bind(device, &mpm_layout, &[&params_buffer, &particles, &grid_fixed, &grid_v, &materials, &block_flags]);
+        let mpm_group = bind_at(
+            device,
+            &mpm_layout,
+            &[
+                (0, &params_buffer),
+                (1, &particles),
+                (2, &grid_fixed),
+                (3, &grid_v),
+                (4, &materials),
+                (5, &block_flags),
+                (15, &heightmap),
+            ],
+        );
         let g2p2g = mpm.pop().unwrap();
         let g2p = mpm.pop().unwrap();
         let grid_update = mpm.pop().unwrap();
@@ -327,10 +357,11 @@ impl Solver3 {
             device,
             "cut3d.wgsl",
             &module,
-            &[uniform(0), storage(1, false), storage(2, true)],
+            &[uniform(0), storage(1, false), storage(2, true), storage(15, true)],
             &["cut"],
         );
-        let cut_group = bind(device, &cut_layout, &[&cut_params, &particles, &segments]);
+        let cut_group =
+            bind_at(device, &cut_layout, &[(0, &cut_params), (1, &particles), (2, &segments), (15, &heightmap)]);
 
         let stats_params = StatsParams { num_particles, moving_speed: MOVING_SPEED, _pad: [0; 2] };
         let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM);
@@ -356,6 +387,7 @@ impl Solver3 {
             num_particles,
             particles,
             materials,
+            heightmap,
             snapshot,
             params,
             params_buffer,
@@ -419,7 +451,7 @@ impl Solver3 {
             num_segments: segments.len() as u32,
             snow_thickness: self.scene.config.total_thickness(),
             _pad: 0,
-            terrain: self.scene.terrain.into(),
+            terrain: (&self.scene.terrain).into(),
         };
         queue.write_buffer(&self.cut_params, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&self.segments, 0, bytemuck::cast_slice(segments));

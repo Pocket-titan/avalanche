@@ -263,6 +263,17 @@ pub(crate) fn pipelines_for_module(
     (layout, pipelines)
 }
 
+/// Bind buffers to explicit binding numbers.
+pub(crate) fn bind_at(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[(u32, &wgpu::Buffer)],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> =
+        buffers.iter().map(|(i, b)| wgpu::BindGroupEntry { binding: *i, resource: b.as_entire_binding() }).collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+}
+
 /// Bind buffers to consecutive bindings 0..n.
 pub(crate) fn bind(
     device: &wgpu::Device,

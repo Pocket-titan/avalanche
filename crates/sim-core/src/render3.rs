@@ -307,9 +307,18 @@ impl Renderer3 {
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
         let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("render3 view"),
-            entries: &[buffer_entry(0, wgpu::BufferBindingType::Uniform), buffer_entry(1, ro), buffer_entry(2, ro)],
+            entries: &[
+                buffer_entry(0, wgpu::BufferBindingType::Uniform),
+                buffer_entry(1, ro),
+                buffer_entry(2, ro),
+                buffer_entry(15, ro),
+            ],
         });
-        let group0 = crate::solver::bind(device, &layout0, &[&uniforms, &solver.particles, &solver.materials]);
+        let group0 = crate::solver::bind_at(
+            device,
+            &layout0,
+            &[(0, &uniforms), (1, &solver.particles), (2, &solver.materials), (15, &solver.heightmap)],
+        );
 
         let shadow_view = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -614,7 +623,7 @@ impl Renderer3 {
             powder_speed: 1.5,
             light_center: [0.5 * d[0], 0.5 * d[1], 0.5 * d[2]],
             res_x: size[0] as f32,
-            terrain: scene.terrain.into(),
+            terrain: (&scene.terrain).into(),
             domain: d,
             res_y: size[1] as f32,
         };

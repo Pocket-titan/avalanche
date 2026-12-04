@@ -349,15 +349,22 @@ time to **90–100% of real time at 120 fps**, ~12 ms GPU per frame at 1.5× ren
 Triggers added: skier (drawn track, 6 m/s, person-sized load) and explosive (crater + radial
 kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (buttons, Q/E).
 
-### Phase 5 — Real terrain & polish
-- [ ] Adjustable sun direction (azimuth / elevation sliders).
-- [ ] Explicit view rotation controls (buttons / snap to 90°) in addition to right-drag orbit.
-- [ ] Terrain picker: choose a slope on a map. DEM sources: swissALTI3D (Switzerland, open),
-      Copernicus DEM / AWS Terrain Tiles (global).
-- [ ] Crop the selection into the diorama box; auto-place the snowpack by slope angle.
-- [ ] More triggers: skier (moving load), explosive, cornice fall.
+### Phase 5 — Real terrain & polish (mostly ✅)
+- [x] Adjustable sun direction (azimuth / elevation sliders).
+- [x] Explicit view rotation controls (buttons / snap to 90°, Q/E) in addition to right-drag orbit.
+- [x] Real terrain: Terrarium elevation tiles (AWS Terrain Tiles, fetched by the browser) around a
+      preset or custom location; the picker searches ~600 m around it for the patch whose mean
+      slope is closest to 38°, orients its fall line down the box and scales it uniformly into the
+      diorama (1:8–1:27; slope angles preserved). Sampled heightmap shared by solver, saw and
+      renderer (`heightmap` storage buffer, binding 15); GPU matches the CPU reference on it.
+- [x] More triggers: skier (moving load) and explosive.
 - [ ] Runout validation against AvaFrame.
-- [ ] Performance tuning (particle sorting, subgroup ops), mobile/integrated GPU testing.
+- Local releases did not emerge: with ±30% weak-layer variability a 20 m wide box still released
+  all or nothing across its width (5–10 m wide cuts either held or released everything). Flank
+  formation likely needs larger-scale variability, terrain features or slab-fracture tuning.
+- [ ] A map view to pick the location visually (currently presets + coordinates).
+- [ ] Cornice fall trigger.
+- [ ] Mobile/integrated GPU testing.
 
 ---
 

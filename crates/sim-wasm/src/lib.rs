@@ -211,6 +211,34 @@ impl Simulator {
         }
     }
 
+    /// Use real terrain for the 3D slope. `heights` (m) are samples on a regular grid,
+    /// row-major `k * nx + i`, with `i` running down the fall line and `k` across it, `spacing`
+    /// metres apart on the ground. The patch is scaled uniformly (slope angles are kept) to fit
+    /// the box; the box height grows to fit the relief. Rebuilds.
+    #[wasm_bindgen(js_name = setRealTerrain)]
+    pub fn set_real_terrain(&mut self, heights: Vec<f32>, nx: u32, nz: u32, spacing: f32) {
+        if nx < 2 || nz < 2 || heights.len() != (nx * nz) as usize || spacing.is_nan() || spacing <= 0.0 {
+            log::error!("setRealTerrain: bad grid ({nx} × {nz}, {} heights, spacing {spacing})", heights.len());
+            return;
+        }
+        let patch = sim_model::three::ElevationPatch { nx, nz, spacing, heights };
+        let mut c = self.inner.config3();
+        let headroom = c.layers.total_thickness() + 4.0;
+        let (hm, height) = patch.fit(c.domain[0], c.domain[2], 2.0, headroom);
+        c.domain[1] = height.clamp(8.0, 48.0);
+        c.heightmap = Some(std::sync::Arc::new(hm));
+        self.inner.set_config3(c);
+    }
+
+    /// Back to the synthetic slope. Rebuilds.
+    #[wasm_bindgen(js_name = clearRealTerrain)]
+    pub fn clear_real_terrain(&mut self) {
+        let mut c = self.inner.config3();
+        c.heightmap = None;
+        c.domain[1] = sim_core::Scene3Config::default().domain[1];
+        self.inner.set_config3(c);
+    }
+
     /// Cross-slope curvature of the 3D terrain (1/m; 0 = planar, > 0 = gully). Rebuilds.
     #[wasm_bindgen(js_name = setBowl)]
     pub fn set_bowl(&mut self, k: f32) {

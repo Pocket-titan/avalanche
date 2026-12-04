@@ -68,6 +68,30 @@
       <p class="hint" id="saw-hint">Drag to cut. Hold still to cut deeper.</p>
       <p class="hint" id="tool-hint" hidden></p>
 
+      <div class="section" id="terrain-section">Terrain</div>
+      <div id="terrain-controls" class="terrain">
+        <label>
+          <span class="row">Slope</span>
+          <select id="terrain-source">
+            <option value="synthetic" selected>Synthetic slope</option>
+          </select>
+        </label>
+        <div id="terrain-custom" class="row2" hidden>
+          <input id="terrain-lat" type="number" step="0.0001" placeholder="Latitude" />
+          <input id="terrain-lon" type="number" step="0.0001" placeholder="Longitude" />
+        </div>
+        <label id="terrain-area-row" hidden>
+          <span class="row">Area</span>
+          <select id="terrain-area">
+            <option value="250">250 m wide (1:8)</option>
+            <option value="400" selected>400 m wide (1:13)</option>
+            <option value="800">800 m wide (1:27)</option>
+          </select>
+        </label>
+        <button id="terrain-load" class="small" hidden>Load terrain</button>
+        <p class="hint" id="terrain-status"></p>
+      </div>
+
       <div class="section">Snowpack <span class="hint">(rebuilds)</span></div>
       <label>
         <span class="row">Slope angle <output id="slope-value"></output></span>

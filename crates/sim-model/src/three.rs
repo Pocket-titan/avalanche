@@ -3,13 +3,95 @@
 //! Axes: x = down the fall line, y = up, z = across the slope.
 //! The terrain functions are mirrored exactly in `sim-core/shaders/common3d.wgsl`.
 
+use std::sync::Arc;
+
 use crate::{Controls, JITTER, Scenario, SceneConfig, Snowpack, jitter};
+
+/// A sampled terrain in domain coordinates: heights (m) on a regular grid over x ∈ [0, W],
+/// z ∈ [0, D], sampled bilinearly. Used for real terrain from elevation data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heightmap {
+    pub nx: u32,
+    pub nz: u32,
+    /// Grid spacing (m, domain units).
+    pub cell: f32,
+    /// Row-major heights, index `k * nx + i` at (x = i·cell, z = k·cell).
+    pub heights: Vec<f32>,
+}
+
+impl Heightmap {
+    fn at(&self, i: i64, k: i64) -> f32 {
+        let i = i.clamp(0, self.nx as i64 - 1) as usize;
+        let k = k.clamp(0, self.nz as i64 - 1) as usize;
+        self.heights[k * self.nx as usize + i]
+    }
+
+    /// Cell indices and fractions of (x, z).
+    fn locate(&self, x: f32, z: f32) -> (i64, i64, f32, f32) {
+        let (u, v) = (x / self.cell, z / self.cell);
+        let (i, k) = (u.floor(), v.floor());
+        (i as i64, k as i64, u - i, v - k)
+    }
+
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        let (i, k, fx, fz) = self.locate(x, z);
+        let (h00, h10, h01, h11) = (self.at(i, k), self.at(i + 1, k), self.at(i, k + 1), self.at(i + 1, k + 1));
+        let a = h00 + (h10 - h00) * fx;
+        let b = h01 + (h11 - h01) * fx;
+        a + (b - a) * fz
+    }
+
+    /// Gradient of the bilinear interpolant.
+    pub fn gradient(&self, x: f32, z: f32) -> [f32; 2] {
+        let (i, k, fx, fz) = self.locate(x, z);
+        let (h00, h10, h01, h11) = (self.at(i, k), self.at(i + 1, k), self.at(i, k + 1), self.at(i + 1, k + 1));
+        let dx = ((h10 - h00) * (1.0 - fz) + (h11 - h01) * fz) / self.cell;
+        let dz = ((h01 - h00) * (1.0 - fx) + (h11 - h10) * fx) / self.cell;
+        [dx, dz]
+    }
+
+    pub fn min_max(&self) -> (f32, f32) {
+        self.heights.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)))
+    }
+}
+
+/// Real-world elevation samples to be fitted into the diorama.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElevationPatch {
+    /// Samples on a regular grid, row-major (`k * nx + i`), x/z in metres on the ground.
+    pub nx: u32,
+    pub nz: u32,
+    /// Ground distance between samples (m).
+    pub spacing: f32,
+    pub heights: Vec<f32>,
+}
+
+impl ElevationPatch {
+    /// Scale the patch uniformly (keeping slope angles) so its width spans the domain, resample
+    /// it onto a heightmap and put its lowest point `base` metres above the floor. Returns the
+    /// heightmap and the domain height needed to fit the relief plus `headroom`.
+    pub fn fit(&self, domain_w: f32, domain_d: f32, base: f32, headroom: f32) -> (Heightmap, f32) {
+        let real_w = (self.nx - 1) as f32 * self.spacing;
+        let scale = domain_w / real_w;
+        let src = Heightmap { nx: self.nx, nz: self.nz, cell: self.spacing * scale, heights: self.heights.clone() };
+        let cell = src.cell.clamp(0.25, 0.5);
+        let (nx, nz) = ((domain_w / cell).ceil() as u32 + 1, (domain_d / cell).ceil() as u32 + 1);
+        let lo = src.min_max().0;
+        let heights = (0..nz)
+            .flat_map(|k| (0..nx).map(move |i| (i, k)))
+            .map(|(i, k)| (src.height(i as f32 * cell, k as f32 * cell) - lo) * scale + base)
+            .collect();
+        let hm = Heightmap { nx, nz, cell, heights };
+        let top = hm.min_max().1;
+        (hm, top + headroom)
+    }
+}
 
 /// Heightfield: the 2D slope profile along x, plus a cross-slope bowl and gentle roughness.
 ///
 /// `h(x, z) = profile(x) + bowl·(z − z_mid)² + rough·sin(kx·x)·sin(kz·z)`
 /// with `profile = smax(y_flat + slope_tan·(x_toe − x), y_flat, blend)`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Terrain3 {
     pub slope_tan: f32,
     pub x_toe: f32,
@@ -22,6 +104,8 @@ pub struct Terrain3 {
     pub rough: f32,
     pub rough_kx: f32,
     pub rough_kz: f32,
+    /// Real terrain: when set, it replaces the analytic slope entirely.
+    pub heightmap: Option<Arc<Heightmap>>,
 }
 
 impl Terrain3 {
@@ -34,6 +118,9 @@ impl Terrain3 {
     }
 
     pub fn height(&self, x: f32, z: f32) -> f32 {
+        if let Some(hm) = &self.heightmap {
+            return hm.height(x, z);
+        }
         let (a, b, h) = (self.line(x), self.y_flat, self.weight(x));
         let profile = b + (a - b) * h + self.blend * h * (1.0 - h);
         let dz = z - self.z_mid;
@@ -42,6 +129,9 @@ impl Terrain3 {
 
     /// (∂h/∂x, ∂h/∂z).
     pub fn gradient(&self, x: f32, z: f32) -> [f32; 2] {
+        if let Some(hm) = &self.heightmap {
+            return hm.gradient(x, z);
+        }
         let (sx, cx) = (self.rough_kx * x).sin_cos();
         let (sz, cz) = (self.rough_kz * z).sin_cos();
         [
@@ -64,7 +154,7 @@ impl Terrain3 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Scene3Config {
     pub slope_deg: f32,
     /// Domain size (m): x (fall line), y (up), z (across).
@@ -82,6 +172,9 @@ pub struct Scene3Config {
     pub weak_variability: f32,
     /// Correlation length of that variability (m).
     pub variability_scale: f32,
+    /// Real terrain (already fitted to the domain). `slope_deg`, `bowl` and `roughness` are
+    /// ignored when set.
+    pub heightmap: Option<Arc<Heightmap>>,
     pub cfl: f32,
     pub max_flow_speed: f32,
     pub settle_time: f32,
@@ -105,6 +198,7 @@ impl Default for Scene3Config {
             roughness: 0.15,
             weak_variability: 0.3,
             variability_scale: 3.0,
+            heightmap: None,
             cfl: 0.45,
             max_flow_speed: 12.0,
             settle_time: 2.0,
@@ -177,6 +271,7 @@ impl Scene3 {
             rough: config.roughness,
             rough_kx: 0.45,
             rough_kz: 0.6,
+            heightmap: config.heightmap.clone(),
         };
 
         let spacing = dx / config.ppc_axis as f32;

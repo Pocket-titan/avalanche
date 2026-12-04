@@ -1,5 +1,6 @@
 import init, { Simulator } from "./wasm/sim_wasm.js";
 import { LayerEditor, fillKindHelp } from "./layers";
+import { PRESETS, fetchPatch } from "./terrain";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -252,7 +253,8 @@ async function main() {
     setSlider("slope", DEFAULTS[dim].slope);
     layers.loadScenario(0);
     fillQuality(dim);
-    for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools"]) $(id).hidden = dim !== 3;
+    for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
+      $(id).hidden = dim !== 3;
     if (dim !== 3) setTool(0);
     $("saw-hint").textContent =
       dim === 3
@@ -261,6 +263,59 @@ async function main() {
   };
   dimension.addEventListener("change", applyDimension);
   applyDimension();
+  // Real terrain (3D).
+  const terrainSource = $<HTMLSelectElement>("terrain-source");
+  PRESETS.forEach((p, i) => terrainSource.add(new Option(p.name, String(i))));
+  terrainSource.add(new Option("Custom coordinates…", "custom"));
+  const terrainStatus = $("terrain-status");
+  const setRealTerrainUi = (real: boolean) => {
+    for (const id of ["slope", "bowl"]) $<HTMLInputElement>(id).disabled = real;
+    $("terrain-area-row").hidden = !real && terrainSource.value === "synthetic";
+    $("terrain-load").hidden = terrainSource.value === "synthetic";
+    $("terrain-custom").hidden = terrainSource.value !== "custom";
+  };
+  terrainSource.addEventListener("change", () => {
+    if (terrainSource.value === "synthetic") {
+      sim.clearRealTerrain();
+      terrainStatus.textContent = "";
+      setRealTerrainUi(false);
+      return;
+    }
+    setRealTerrainUi(true);
+    if (terrainSource.value !== "custom") loadTerrain();
+  });
+  const loadTerrain = async () => {
+    const preset = PRESETS[Number(terrainSource.value)];
+    const loc =
+      terrainSource.value === "custom"
+        ? {
+            name: "Custom",
+            lat: Number($<HTMLInputElement>("terrain-lat").value),
+            lon: Number($<HTMLInputElement>("terrain-lon").value),
+          }
+        : preset;
+    if (!Number.isFinite(loc.lat) || !Number.isFinite(loc.lon) || Math.abs(loc.lat) > 85) {
+      terrainStatus.textContent = "Enter a latitude and longitude.";
+      return;
+    }
+    const width = Number($<HTMLSelectElement>("terrain-area").value);
+    terrainStatus.textContent = "Loading elevation data…";
+    try {
+      // Same footprint aspect as the box (30 m × 12 m).
+      const patch = await fetchPatch(loc, width, 2.5);
+      sim.setRealTerrain(patch.heights, patch.nx, patch.nz, patch.spacing);
+      const faces = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(patch.aspectDeg / 45) % 8];
+      const moved = patch.movedM > 1 ? ` (steepest suitable patch, ${Math.round(patch.movedM)} m from the location)` : "";
+      terrainStatus.textContent =
+        `Mean slope ${patch.meanSlopeDeg.toFixed(0)}°, facing ${faces}${moved}. ` +
+        `Scaled 1:${Math.round(width / 30)} into the box (angles preserved). Elevation: AWS Terrain Tiles.`;
+    } catch (e) {
+      terrainStatus.textContent = `Could not load elevation data (${e instanceof Error ? e.message : e}).`;
+    }
+  };
+  $("terrain-load").addEventListener("click", loadTerrain);
+  $("terrain-area").addEventListener("change", () => terrainSource.value !== "synthetic" && loadTerrain());
+
   // Trigger tools (skier and explosive are 3D only).
   let tool = 0;
   const TOOL_HINTS = [

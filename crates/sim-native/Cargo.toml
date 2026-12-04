@@ -1,0 +1,13 @@
+[package]
+name = "sim-native"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+sim-core = { path = "../sim-core" }
+wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
+winit.workspace = true
+pollster.workspace = true
+env_logger.workspace = true
+log.workspace = true

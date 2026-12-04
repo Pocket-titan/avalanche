@@ -1,0 +1,39 @@
+# Avalanche Simulator
+
+Interactive, physically based snow avalanche simulation in the browser:
+MLS-MPM on the GPU (WebGPU) with Rust + `wgpu`, and a TypeScript UI. See [PLAN.md](PLAN.md).
+
+## Prerequisites
+
+- Rust (stable) with the wasm target: `rustup target add wasm32-unknown-unknown`
+- `wasm-bindgen` CLI matching the crate version: `cargo install wasm-bindgen-cli --version 0.2.130`
+- Node.js 20+
+- Optional: `wasm-opt` (binaryen), used by release builds when present
+- A WebGPU-capable browser (recent Chrome, Edge, Safari)
+
+## Run
+
+```sh
+# Web (dev server, rebuilds wasm + reloads on .rs/.wgsl changes)
+cd web && npm install && npm run dev
+
+# Native window (same sim-core, Metal/Vulkan/DX12)
+cargo run -p sim-native
+
+# Tests
+cargo test --workspace
+
+# Production web build -> web/dist
+cd web && npm run build
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/sim-core` | GPU setup, solver (WGSL in `shaders/`), rendering, GPU timing |
+| `crates/sim-ref` | CPU reference solver for validating the GPU solver |
+| `crates/sim-native` | Native winit runner |
+| `crates/sim-wasm` | wasm-bindgen API used by the web UI |
+| `web/` | Vite + TypeScript UI |
+| `scripts/build-wasm.sh` | Builds sim-wasm and generates JS bindings into `web/src/wasm` |

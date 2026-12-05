@@ -520,7 +520,7 @@ impl Renderer3 {
                 },
             ),
             terrain: build(
-                &layout_main,
+                &layout_screen,
                 PipelineSpec {
                     label: "terrain3",
                     vs: "terrain_vs",
@@ -530,7 +530,7 @@ impl Renderer3 {
                 },
             ),
             walls: build(
-                &layout_main,
+                &layout_screen,
                 PipelineSpec {
                     label: "walls3",
                     vs: "wall_vs",
@@ -781,24 +781,6 @@ impl Renderer3 {
                 pass.draw_indirect(&self.visible, 16);
             }
         }
-        // 2. Sky, terrain, walls.
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene3"),
-                color_attachments: &[color(target, clear)],
-                depth_stencil_attachment: depth(&t.depth, wgpu::LoadOp::Clear(1.0)),
-                timestamp_writes: ts!("scene"),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.group0, &[]);
-            pass.set_bind_group(1, &self.group_shadow, &[]);
-            pass.set_pipeline(&self.sky);
-            pass.draw(0..3, 0..1);
-            pass.set_pipeline(&self.terrain);
-            pass.draw(0..terrain_verts, 0..1);
-            pass.set_pipeline(&self.walls);
-            pass.draw(0..wall_verts, 0..1);
-        }
         // 3a. Terrain depth at snow-texture resolution (particles are depth-tested against it).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -831,11 +813,10 @@ impl Renderer3 {
                 pass.draw_indirect(&self.visible, 0);
             }
         }
-        // 4–6. Bilateral blur (two separable passes) and composite.
+        // 4–5. Bilateral blur (two separable passes).
         for (label, pipeline, group, view, load) in [
             ("blur", &self.blur_h, &t.group_blur_h, &t.eye_tmp, no_snow),
             ("blur", &self.blur_v, &t.group_blur_v, &t.eye_smooth, no_snow),
-            ("composite", &self.composite, &t.group_composite, target, wgpu::LoadOp::Load),
         ] {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("screen3"),
@@ -850,7 +831,41 @@ impl Renderer3 {
             pass.set_pipeline(pipeline);
             pass.draw(0..3, 0..1);
         }
-        // 7. Powder cloud (skipped when nothing is moving fast).
+        // 6. Sky, terrain, walls — after the snow passes, so ground hidden under snow skips shading.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene3"),
+                color_attachments: &[color(target, clear)],
+                depth_stencil_attachment: depth(&t.depth, wgpu::LoadOp::Clear(1.0)),
+                timestamp_writes: ts!("scene"),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.group0, &[]);
+            pass.set_bind_group(1, &self.group_shadow, &[]);
+            pass.set_bind_group(2, &t.group_composite, &[]);
+            pass.set_pipeline(&self.sky);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.terrain);
+            pass.draw(0..terrain_verts, 0..1);
+            pass.set_pipeline(&self.walls);
+            pass.draw(0..wall_verts, 0..1);
+        }
+        // 7. Composite the snow surface over the scene.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("composite3"),
+                color_attachments: &[color(target, wgpu::LoadOp::Load)],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts!("composite"),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.group0, &[]);
+            pass.set_bind_group(1, &self.group_shadow, &[]);
+            pass.set_bind_group(2, &t.group_composite, &[]);
+            pass.set_pipeline(&self.composite);
+            pass.draw(0..3, 0..1);
+        }
+        // 8. Powder cloud (skipped when nothing is moving fast).
         if self.powder_active && n >= POWDER_STRIDE {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("powder3"),

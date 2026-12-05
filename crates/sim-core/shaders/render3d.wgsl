@@ -299,8 +299,33 @@ fn soil_albedo(p: vec3<f32>, depth: f32, footprint: f32) -> vec3<f32> {
     return c;
 }
 
+/// Snow coverage at a screen pixel, exactly as composite_fs computes it.
+fn snow_coverage(pos: vec2<f32>) -> f32 {
+    let hp = pos * view.snow_scale - 0.5;
+    let base = vec2<i32>(floor(hp));
+    let f = hp - floor(hp);
+    var coverage = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        if is_snow(raw_depth(base + o)) {
+            coverage += w;
+        }
+    }
+    return coverage;
+}
+
+/// The scene pass runs after the snow passes: ground the composite will paint over with opaque
+/// snow (alpha saturates at coverage 0.75) isn't worth shading.
+fn under_snow(pos: vec2<f32>) -> bool {
+    return snow_coverage(pos) >= 0.76;
+}
+
 @fragment
 fn terrain_fs(in: SurfOut) -> @location(0) vec4<f32> {
+    if under_snow(in.pos.xy) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let footprint = length(fwidth(in.world));
     let albedo = soil_albedo(in.world, 0.0, footprint);
     return vec4<f32>(shade_ground(albedo, normalize(in.normal), in.world), 1.0);
@@ -341,6 +366,9 @@ fn wall_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
 
 @fragment
 fn wall_fs(in: SurfOut) -> @location(0) vec4<f32> {
+    if under_snow(in.pos.xy) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let footprint = length(fwidth(in.world));
     let depth = t3_height(view.terrain, in.world.x, in.world.z) - in.world.y;
     let albedo = soil_albedo(in.world, depth, footprint);

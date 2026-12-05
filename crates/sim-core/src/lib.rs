@@ -760,8 +760,10 @@ impl Simulator {
             n = n.min(to_settle as u32);
         }
         self.accumulator = if self.throttled { 0.0 } else { self.accumulator - n as f32 * step };
-        self.realtime_factor =
-            if dt > 0.0 { (n as f32 * step / (dt.min(1.0 / 30.0) * self.time_scale)).min(1.0) } else { 1.0 };
+        // Frames alternate between ⌊k⌋ and ⌈k⌉ substeps: smooth so the readout shows the average.
+        let now = if dt > 0.0 { n as f32 * step / (dt.min(1.0 / 30.0) * self.time_scale) } else { 1.0 };
+        let smooth = if self.realtime_factor > 0.0 { 0.9 * self.realtime_factor + 0.1 * now } else { now };
+        self.realtime_factor = smooth;
         n
     }
 
@@ -913,7 +915,7 @@ impl Simulator {
             brush_depth: self.current_depth(),
             dim: self.dim(),
             asleep: self.asleep,
-            realtime: self.realtime_factor,
+            realtime: self.realtime_factor.min(1.0),
         }
     }
 

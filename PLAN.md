@@ -374,8 +374,15 @@ Measured natively on M5 Pro with nothing else using the GPU (`--bench3`, `--benc
   - The particle quad sits at the sphere front; no `frag_depth` write (keeps early depth test).
   - Per-pass GPU timestamps are unreliable on Apple's tile-based GPUs for render passes
     (overlap); trust wall-clock totals and ablations.
-- Remaining per 60 Hz frame (1920×1200): sim ~3.8 ms (7 substeps) + render ~1.8 ms. Next levers:
-  bake the procedural soil (scene pass ~0.5 ms), fewer substeps via a stiffness-aware dt.
+- The scene pass (sky, soil terrain, walls) now runs after the snow passes and skips shading
+  ground that the composite will cover with opaque snow: 1.84 → 1.67 ms at 1920×1200,
+  2.62 → 2.28 ms at 2880×1800. (A 64³ noise texture instead of hashed value noise was slower
+  on Apple GPUs: scattered 3D-texture reads cost more than the ALU hashes.)
+- In Chrome (M5 Pro, 1.5× render scale): 120 fps at ~4.2 ms GPU per frame mid-avalanche
+  (was ~12 ms), simulation at 100% of real time.
+- Remaining per 60 Hz frame (1920×1200): sim ~3.8 ms (7 substeps) + render ~1.7 ms. The next
+  lever is the substep count: an adaptive dt from the measured max speed (flows peak ~5 m/s, the
+  budget assumes 12) would save ~15%, but needs care around explosive kicks and re-calibration.
 
 Triggers added: skier (drawn track, 6 m/s, person-sized load) and explosive (crater + radial
 kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (buttons, Q/E).

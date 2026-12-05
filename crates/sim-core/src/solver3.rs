@@ -18,31 +18,25 @@ const PARTICLE_WG: u32 = 128;
 /// Sparse-grid block edge in nodes; must match `BLOCK` in mpm3d.wgsl.
 const BLOCK: u32 = 4;
 
-/// Must match `Particle3` in common3d.wgsl (160 bytes). Matrices are column-major with
-/// each column padded to 4 floats (WGSL `mat3x3<f32>` layout).
+/// Must match `Particle3` in common3d.wgsl (112 bytes). Matrices are column-major, unpadded.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuParticle3 {
     pub x: [f32; 3],
-    pub vol0: f32,
-    pub v: [f32; 3],
     pub material: u32,
-    pub c: [f32; 12],
-    pub f: [f32; 12],
-    pub alpha: f32,
+    pub v: [f32; 3],
     pub damage: f32,
-    /// Kirchhoff stress τ02, τ12 (written by g2p, read by p2g).
-    pub tau_off: [f32; 2],
-    /// τ00, τ11, τ22.
-    pub tau_diag: [f32; 3],
-    pub tau01: f32,
+    pub alpha: f32,
+    pub vol0: f32,
+    pub c: [f32; 9],
+    pub f: [f32; 9],
 }
 
 impl GpuParticle3 {
-    /// Row-major 3x3 view of the padded column-major F.
+    /// Row-major 3x3 view of the column-major F.
     pub fn f_rows(&self) -> [[f32; 3]; 3] {
         let f = &self.f;
-        [[f[0], f[4], f[8]], [f[1], f[5], f[9]], [f[2], f[6], f[10]]]
+        [[f[0], f[3], f[6]], [f[1], f[4], f[7]], [f[2], f[5], f[8]]]
     }
 }
 
@@ -206,14 +200,14 @@ struct StatsParams {
     _pad: [u32; 2],
 }
 
-const _: () = assert!(size_of::<GpuParticle3>() == 160);
+const _: () = assert!(size_of::<GpuParticle3>() == 112);
 const _: () = assert!(size_of::<GpuMaterial3>() == 48);
 const _: () = assert!(size_of::<GpuTerrain3>() == 48);
 const _: () = assert!(size_of::<SimParams3>() == 96);
 const _: () = assert!(size_of::<CutSegment3>() == 48);
 const _: () = assert!(size_of::<CutParams3>() == 64);
 
-const IDENTITY3: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+const IDENTITY3: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 pub fn initial_particles3(scene: &Scene3) -> Vec<GpuParticle3> {
     scene
@@ -224,13 +218,10 @@ pub fn initial_particles3(scene: &Scene3) -> Vec<GpuParticle3> {
             vol0: p.vol0,
             v: [0.0; 3],
             material: p.material,
-            c: [0.0; 12],
+            c: [0.0; 9],
             f: IDENTITY3,
             alpha: p.alpha,
             damage: 0.0,
-            tau_off: [0.0; 2],
-            tau_diag: [0.0; 3],
-            tau01: 0.0,
         })
         .collect()
 }
@@ -245,11 +236,16 @@ pub struct Solver3 {
     snapshot: wgpu::Buffer,
     params: SimParams3,
     params_buffer: wgpu::Buffer,
-    mpm_group: wgpu::BindGroup,
+    /// Two bind groups with the block-flag buffers swapped; substeps alternate between them.
+    mpm_groups: [wgpu::BindGroup; 2],
+    parity: std::cell::Cell<usize>,
     p2g: wgpu::ComputePipeline,
     grid_update: wgpu::ComputePipeline,
-    g2p: wgpu::ComputePipeline,
     g2p2g: wgpu::ComputePipeline,
+    /// The grid holds the scatter of the last substep, so the next frame starts with
+    /// grid_update. Anything that edits particles between frames (cut, trigger, reset) makes it
+    /// stale: the next frame then clears it and scatters afresh.
+    grid_stale: std::cell::Cell<bool>,
     /// Block grid dimensions (grid_update dispatch is blocks.x·blocks.y × blocks.z).
     blocks: [u32; 3],
 
@@ -313,7 +309,7 @@ impl Solver3 {
         let params_buffer = init("sim params3", bytemuck::bytes_of(&params), U::UNIFORM | U::COPY_DST);
         let grid_fixed = empty("grid3 fixed-point", grid_nodes * 16, U::STORAGE);
         let grid_v = empty("grid3 velocity", grid_nodes * 16, U::STORAGE);
-        let block_flags = empty("block3 flags", num_blocks as u64 * 4, U::STORAGE);
+        let block_flags = [0, 1].map(|_| empty("block3 flags", num_blocks as u64 * 4, U::STORAGE));
 
         let module = shader::module3(device, "mpm3d.wgsl", include_str!("../shaders/mpm3d.wgsl"));
         let (mpm_layout, mut mpm) = pipelines_for_module(
@@ -327,25 +323,28 @@ impl Solver3 {
                 storage(3, false),
                 storage(4, true),
                 storage(5, false),
+                storage(6, false),
                 storage(15, true),
             ],
-            &["p2g", "grid_update", "g2p", "g2p2g"],
+            &["p2g", "grid_update", "g2p2g"],
         );
-        let mpm_group = bind_at(
-            device,
-            &mpm_layout,
-            &[
-                (0, &params_buffer),
-                (1, &particles),
-                (2, &grid_fixed),
-                (3, &grid_v),
-                (4, &materials),
-                (5, &block_flags),
-                (15, &heightmap),
-            ],
-        );
+        let mpm_groups = [0, 1].map(|k| {
+            bind_at(
+                device,
+                &mpm_layout,
+                &[
+                    (0, &params_buffer),
+                    (1, &particles),
+                    (2, &grid_fixed),
+                    (3, &grid_v),
+                    (4, &materials),
+                    (5, &block_flags[k]),
+                    (6, &block_flags[1 - k]),
+                    (15, &heightmap),
+                ],
+            )
+        });
         let g2p2g = mpm.pop().unwrap();
-        let g2p = mpm.pop().unwrap();
         let grid_update = mpm.pop().unwrap();
         let p2g = mpm.pop().unwrap();
 
@@ -391,11 +390,12 @@ impl Solver3 {
             snapshot,
             params,
             params_buffer,
-            mpm_group,
+            mpm_groups,
+            parity: std::cell::Cell::new(0),
             p2g,
             grid_update,
-            g2p,
             g2p2g,
+            grid_stale: std::cell::Cell::new(true),
             blocks,
             cut_params,
             segments,
@@ -426,17 +426,29 @@ impl Solver3 {
         let timestamp_writes = timer.and_then(|t| t.compute_pass("sim"));
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mpm3d"), timestamp_writes });
-        pass.set_bind_group(0, &self.mpm_group, &[]);
         let pg = self.num_particles.div_ceil(PARTICLE_WG);
-        // p2g, then per substep: grid_update + fused g2p2g (one particle read/write per substep);
-        // the last substep uses plain g2p so the grid ends the frame cleared (cuts and triggers
-        // between frames then can't leave stale mass on the grid).
-        pass.set_pipeline(&self.p2g);
-        pass.dispatch_workgroups(pg, 1, 1);
-        for step in 0..substeps {
+        let blocks = (self.blocks[0] * self.blocks[1], self.blocks[2]);
+        // Per substep: grid_update + fused g2p2g (one particle read/write per substep). The last
+        // g2p2g's scatter carries over to the next frame, unless particles were edited since.
+        // Each grid_update + scatter pair flips the block-flag buffers.
+        let flip = |pass: &mut wgpu::ComputePass| {
+            let k = self.parity.get();
+            self.parity.set(1 - k);
+            pass.set_bind_group(0, &self.mpm_groups[k], &[]);
+        };
+        if self.grid_stale.replace(false) {
+            // grid_update consumes (zeroes) whatever is on the grid; its velocities are unused.
+            flip(&mut pass);
             pass.set_pipeline(&self.grid_update);
-            pass.dispatch_workgroups(self.blocks[0] * self.blocks[1], self.blocks[2], 1);
-            pass.set_pipeline(if step + 1 < substeps { &self.g2p2g } else { &self.g2p });
+            pass.dispatch_workgroups(blocks.0, blocks.1, 1);
+            pass.set_pipeline(&self.p2g);
+            pass.dispatch_workgroups(pg, 1, 1);
+        }
+        for _ in 0..substeps {
+            flip(&mut pass);
+            pass.set_pipeline(&self.grid_update);
+            pass.dispatch_workgroups(blocks.0, blocks.1, 1);
+            pass.set_pipeline(&self.g2p2g);
             pass.dispatch_workgroups(pg, 1, 1);
         }
     }
@@ -454,6 +466,7 @@ impl Solver3 {
             terrain: (&self.scene.terrain).into(),
         };
         queue.write_buffer(&self.cut_params, 0, bytemuck::bytes_of(&params));
+        self.grid_stale.set(true);
         queue.write_buffer(&self.segments, 0, bytemuck::cast_slice(segments));
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cut3d"), timestamp_writes: None });
@@ -469,6 +482,7 @@ impl Solver3 {
         }
         let p = Impulse { num_particles: self.num_particles, ..impulse };
         queue.write_buffer(&self.impulse_params, 0, bytemuck::bytes_of(&p));
+        self.grid_stale.set(true);
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("impulse3d"), timestamp_writes: None });
         pass.set_pipeline(&self.impulse);
@@ -509,26 +523,25 @@ impl Solver3 {
 
     pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.copy_buffer_to_buffer(&self.snapshot, 0, &self.particles, 0, self.particles.size());
+        self.grid_stale.set(true);
         self.stats_readback.clear();
     }
 
-    /// Time each kernel separately over `n` dispatches (ms per dispatch: p2g, grid_update, g2p, g2p2g).
+    /// Time each kernel separately over `n` dispatches (ms per dispatch: p2g, grid_update, g2p2g).
     /// Native only. Clobbers the simulation state: rebuild the solver afterwards.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn profile_kernels(&self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> [f64; 4] {
+    pub fn profile_kernels(&self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> [f64; 3] {
         let pg = self.num_particles.div_ceil(PARTICLE_WG);
         let blocks = [self.blocks[0] * self.blocks[1], self.blocks[2], 1];
-        let mut out = [0.0; 4];
+        let mut out = [0.0; 3];
         for (k, (pipeline, groups)) in
-            [(&self.p2g, [pg, 1, 1]), (&self.grid_update, blocks), (&self.g2p, [pg, 1, 1]), (&self.g2p2g, [pg, 1, 1])]
-                .into_iter()
-                .enumerate()
+            [(&self.p2g, [pg, 1, 1]), (&self.grid_update, blocks), (&self.g2p2g, [pg, 1, 1])].into_iter().enumerate()
         {
             let run = |count: u32| {
                 let mut enc = device.create_command_encoder(&Default::default());
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_bind_group(0, &self.mpm_group, &[]);
+                    pass.set_bind_group(0, &self.mpm_groups[0], &[]);
                     pass.set_pipeline(pipeline);
                     for _ in 0..count {
                         // grid_update needs flagged blocks to do real work: keep p2g's flags.

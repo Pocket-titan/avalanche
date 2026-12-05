@@ -1,6 +1,7 @@
 // 3D MLS-MPM with the snow model (Hencky + cohesive Cam-Clay + damage → Drucker–Prager).
 // Mirrors sim-ref/src/three.rs. Same structure as the 2D mpm.wgsl:
-// p2g (fixed-point atomics, marks active blocks) → grid_update (per 4×4×4 block) → g2p.
+// p2g (fixed-point atomics, marks active blocks) → grid_update (per 4×4×4 block) → g2p2g
+// (gather + constitutive update + the next substep's scatter, fused).
 
 struct SimParams3 {
     grid: vec3<u32>,
@@ -22,7 +23,11 @@ struct SimParams3 {
 @group(0) @binding(2) var<storage, read_write> grid_fixed: array<atomic<i32>>;
 @group(0) @binding(3) var<storage, read_write> grid_v: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> materials: array<Material>;
+// Active-block flags, ping-ponged between substeps: scatter marks `block_flags`; the next
+// grid_update reads them as `block_flags_prev` (bound swapped) and clears `block_flags` for the
+// scatter that follows it.
 @group(0) @binding(5) var<storage, read_write> block_flags: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> block_flags_prev: array<atomic<u32>>;
 
 const PARTICLE_WG: u32 = 128u; // must match PARTICLE_WG in solver3.rs
 const BLOCK: u32 = 4u; // 4×4×4 = 64 nodes = one grid_update workgroup
@@ -46,14 +51,15 @@ fn node_index(n: vec3<u32>) -> u32 {
     return (n.z * P.grid.y + n.y) * P.grid.x + n.x;
 }
 
+/// Mark the block holding a stencil's base node. The stencil reaches 2 nodes further, into at
+/// most the next block along each axis; grid_update accounts for that by also checking the
+/// flags of its lower neighbours.
 fn mark_block(n: vec3<i32>) {
-    if in_grid(n) {
-        let b = vec3<u32>(n) / BLOCK;
-        let nb = blocks();
-        let i = (b.z * nb.y + b.y) * nb.x + b.x;
-        if atomicLoad(&block_flags[i]) == 0u {
-            atomicStore(&block_flags[i], 1u);
-        }
+    let b = vec3<u32>(clamp(n, vec3<i32>(0), vec3<i32>(P.grid) - 1)) / BLOCK;
+    let nb = blocks();
+    let i = (b.z * nb.y + b.y) * nb.x + b.x;
+    if atomicLoad(&block_flags[i]) == 0u {
+        atomicStore(&block_flags[i], 1u);
     }
 }
 
@@ -245,8 +251,10 @@ fn project(p: f32, q: f32, p0: f32, m: Material) -> vec2<f32> {
 
 // Plastic return mapping (if `plastic`) and Kirchhoff stress for the next p2g, sharing one SVD.
 // Updates F (elastic), alpha, damage and the stored stress in place.
-fn update_constitutive(p: ptr<function, Particle3>, m: Material, plastic: bool) {
-    let s = svd3((*p).F);
+/// Plasticity and damage on F (F passed in and returned through `f`); returns the Kirchhoff
+/// stress τ of the corrected elastic state.
+fn update_constitutive(p: ptr<function, Particle3>, f: ptr<function, mat3x3<f32>>, m: Material, plastic: bool) -> mat3x3<f32> {
+    let s = svd3(*f);
     let eps = hencky3(s.sig);
     let tr = eps.x + eps.y + eps.z;
     var eps_new = eps;
@@ -285,14 +293,19 @@ fn update_constitutive(p: ptr<function, Particle3>, m: Material, plastic: bool) 
         if s.sig.z < 0.0 {
             sig_new.z = -sig_new.z;
         }
-        (*p).F = scale_cols(s.U, sig_new) * transpose(s.V);
+        *f = scale_cols(s.U, sig_new) * transpose(s.V);
     }
     // τ = U diag(2μ ε + λ tr ε) Uᵀ for the (possibly corrected) elastic state.
     let trn = eps_new.x + eps_new.y + eps_new.z;
-    let tau = scale_cols(s.U, 2.0 * m.mu * eps_new + vec3<f32>(m.lambda * trn)) * transpose(s.U);
-    (*p).tau_diag = vec3<f32>(tau[0][0], tau[1][1], tau[2][2]);
-    (*p).tau01 = tau[1][0];
-    (*p).tau_off = vec2<f32>(tau[2][0], tau[2][1]);
+    return scale_cols(s.U, 2.0 * m.mu * eps_new + vec3<f32>(m.lambda * trn)) * transpose(s.U);
+}
+
+/// Kirchhoff stress of an elastic state F (already on or inside the yield surface).
+fn elastic_tau(F: mat3x3<f32>, m: Material) -> mat3x3<f32> {
+    let s = svd3(F);
+    let eps = hencky3(s.sig);
+    let tr = eps.x + eps.y + eps.z;
+    return scale_cols(s.U, 2.0 * m.mu * eps + vec3<f32>(m.lambda * tr)) * transpose(s.U);
 }
 
 // Quadratic B-spline weights, transposed: row k holds the 3 stencil weights along axis k,
@@ -314,7 +327,7 @@ fn weights(fx: vec3<f32>) -> Weights {
 }
 
 /// Scatter a particle's mass and momentum (including the stress impulse) to the grid.
-fn scatter(p: Particle3) {
+fn scatter(p: Particle3, tau: mat3x3<f32>) {
     let m = materials[p.material];
     let mass = p.vol0 * m.density;
     let xg = p.x * P.inv_dx;
@@ -322,14 +335,10 @@ fn scatter(p: Particle3) {
     let fx = xg - vec3<f32>(base);
     let w = weights(fx);
 
-    // The 3×3×3 stencil spans at most 2×2×2 blocks.
-    for (var c = 0; c < 8; c++) {
-        mark_block(base + 2 * vec3<i32>(c & 1, (c >> 1) & 1, (c >> 2) & 1));
-    }
+    mark_block(base);
 
-    // Stress was computed at the end of the previous g2p (shares that SVD).
-    let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * particle_tau(p);
-    let affine = stress + mass * p.C;
+    let stress = (-P.dt * p.vol0 * 4.0 * P.inv_dx * P.inv_dx) * tau;
+    let affine = stress + mass * unpack_mat3(p.c);
     let mv = mass * p.v;
 
     for (var gx = 0; gx < 3; gx++) {
@@ -362,10 +371,11 @@ fn p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     if p.material == DEAD {
         return;
     }
-    scatter(p);
+    scatter(p, elastic_tau(unpack_mat3(p.f), materials[p.material]));
 }
 
 var<workgroup> block_active: u32;
+var<workgroup> neighbour_flags: array<u32, 8>;
 
 // Dispatched as (blocks.x * blocks.y, blocks.z): one workgroup per 4×4×4 node block.
 @compute @workgroup_size(64)
@@ -373,14 +383,31 @@ fn grid_update(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
     let nb = blocks();
     let b = vec3<u32>(wid.x % nb.x, wid.x / nb.x, wid.y);
     let bi = (b.z * nb.y + b.y) * nb.x + b.x;
+    // Active if any particle's stencil base lies in this block or a lower neighbour: lanes 0–7
+    // each check one of the 8 candidate blocks.
+    if lid < 8u {
+        let o = vec3<u32>(lid & 1u, (lid >> 1u) & 1u, (lid >> 2u) & 1u);
+        var f = 0u;
+        if all(b >= o) {
+            let nbk = b - o;
+            f = atomicLoad(&block_flags_prev[(nbk.z * nb.y + nbk.y) * nb.x + nbk.x]);
+        }
+        neighbour_flags[lid] = f;
+    }
     if lid == 0u {
-        block_active = atomicLoad(&block_flags[bi]);
+        // Clear this block's flag for the coming scatter (every block, active or not).
+        atomicStore(&block_flags[bi], 0u);
+    }
+    workgroupBarrier();
+    if lid == 0u {
+        var any_flag = 0u;
+        for (var c = 0u; c < 8u; c++) {
+            any_flag |= neighbour_flags[c];
+        }
+        block_active = any_flag;
     }
     if workgroupUniformLoad(&block_active) == 0u {
         return;
-    }
-    if lid == 0u {
-        atomicStore(&block_flags[bi], 0u);
     }
     let local = vec3<u32>(lid % BLOCK, (lid / BLOCK) % BLOCK, lid / (BLOCK * BLOCK));
     let ni = b * BLOCK + local;
@@ -418,7 +445,8 @@ fn grid_update(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
 }
 
 /// Gather grid velocities, advect, update F, plasticity and stress (one MLS-MPM G2P step).
-fn gather_update(p: ptr<function, Particle3>) {
+/// Returns the new Kirchhoff stress for the next scatter.
+fn gather_update(p: ptr<function, Particle3>) -> mat3x3<f32> {
     let xg = (*p).x * P.inv_dx;
     let base = vec3<i32>(floor(xg - 0.5));
     let fx = xg - vec3<f32>(base);
@@ -444,28 +472,16 @@ fn gather_update(p: ptr<function, Particle3>) {
     }
 
     (*p).v = new_v;
-    (*p).C = new_c;
+    (*p).c = pack_mat3(new_c);
     (*p).x += P.dt * new_v;
     let lo = vec3<f32>(2.0 * P.dx);
     let hi = vec3<f32>(P.grid - vec3<u32>(3u)) * P.dx;
     (*p).x = clamp((*p).x, lo, hi);
     let identity = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-    (*p).F = (identity + P.dt * new_c) * (*p).F;
-    update_constitutive(p, materials[(*p).material], P.plastic != 0u);
-}
-
-@compute @workgroup_size(PARTICLE_WG)
-fn g2p(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i >= P.num_particles {
-        return;
-    }
-    var p = particles[i];
-    if p.material == DEAD {
-        return;
-    }
-    gather_update(&p);
-    particles[i] = p;
+    var f = (identity + P.dt * new_c) * unpack_mat3((*p).f);
+    let tau = update_constitutive(p, &f, materials[(*p).material], P.plastic != 0u);
+    (*p).f = pack_mat3(f);
+    return tau;
 }
 
 /// Fused G2P + next substep's P2G: each particle is read and written once per substep.
@@ -479,8 +495,8 @@ fn g2p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     if p.material == DEAD {
         return;
     }
-    gather_update(&p);
+    let tau = gather_update(&p);
     particles[i] = p;
-    scatter(p);
+    scatter(p, tau);
 }
 

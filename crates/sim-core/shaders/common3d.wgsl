@@ -87,25 +87,24 @@ fn t3_normal(t: Terrain3, x: f32, z: f32) -> vec3<f32> {
     return normalize(vec3<f32>(-g.x, 1.0, -g.y));
 }
 
-// 160 bytes; matches `GpuParticle3` in solver3.rs.
+// 112 bytes; matches `GpuParticle3` in solver3.rs. The fields render passes read (x, v,
+// material, damage) are in the first 32 bytes. C and F are packed column-major without padding:
+// the MPM kernels are bandwidth bound, so every byte per particle costs time.
 struct Particle3 {
     x: vec3<f32>,
-    vol0: f32,
-    v: vec3<f32>,
     material: u32,
-    C: mat3x3<f32>,       // APIC affine velocity
-    F: mat3x3<f32>,       // elastic deformation gradient
-    alpha: f32,
+    v: vec3<f32>,
     damage: f32,
-    tau_off: vec2<f32>,   // Kirchhoff stress τ02, τ12 (computed in g2p, used by p2g)
-    tau_diag: vec3<f32>,  // τ00, τ11, τ22
-    tau01: f32,
+    alpha: f32,
+    vol0: f32,
+    c: array<f32, 9>,     // APIC affine velocity C
+    f: array<f32, 9>,     // elastic deformation gradient F
 };
 
-fn particle_tau(p: Particle3) -> mat3x3<f32> {
-    return mat3x3<f32>(
-        vec3<f32>(p.tau_diag.x, p.tau01, p.tau_off.x),
-        vec3<f32>(p.tau01, p.tau_diag.y, p.tau_off.y),
-        vec3<f32>(p.tau_off.x, p.tau_off.y, p.tau_diag.z),
-    );
+fn unpack_mat3(a: array<f32, 9>) -> mat3x3<f32> {
+    return mat3x3<f32>(vec3<f32>(a[0], a[1], a[2]), vec3<f32>(a[3], a[4], a[5]), vec3<f32>(a[6], a[7], a[8]));
+}
+
+fn pack_mat3(m: mat3x3<f32>) -> array<f32, 9> {
+    return array<f32, 9>(m[0].x, m[0].y, m[0].z, m[1].x, m[1].y, m[1].z, m[2].x, m[2].y, m[2].z);
 }

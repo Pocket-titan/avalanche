@@ -495,6 +495,55 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     }
 }
 
+/// Headless 3D benchmark of a running avalanche: settle, saw the weak layer across the slope,
+/// let it flow, then time substeps at several moments (particle order degrades as snow moves).
+fn bench3_flow() {
+    use sim_core::CutSegment3;
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let config = Scene3Config::default();
+    let weak_mask = config.layers.weak_mask();
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let (dt, terrain) = (solver.scene.dt, solver.scene.terrain.clone());
+    let run = |solver: &mut Solver3, t: &mut f32, n: u32| {
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(50);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    let mut t = 0.0;
+    run(&mut solver, &mut t, (config.settle_time / dt).ceil() as u32);
+    let x0 = 0.4 * terrain.x_toe;
+    let d = config.domain[2];
+    let g = |z: f32| [x0, terrain.height(x0, z), z];
+    let seg = CutSegment3::new(g(0.0), g(d), 1.0, f32::INFINITY, weak_mask);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_cut(&ctx.queue, &mut enc, &[seg]);
+    ctx.queue.submit(Some(enc.finish()));
+    let start = t;
+    for _ in 0..12 {
+        let t0 = Instant::now();
+        run(&mut solver, &mut t, 200);
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 200.0;
+        let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+        println!(
+            "t = {:>4.1} s after cut: {ms:.4} ms/substep, {:.0}% slab moving, max v {:.1} m/s",
+            t - start,
+            100.0 * s.moving_fraction(),
+            s.max_speed()
+        );
+        run(&mut solver, &mut t, (1.0 / dt) as u32);
+    }
+}
+
 /// Headless 3D benchmark.
 fn bench3() {
     use sim_model::three::{Scene3, Scene3Config};
@@ -523,10 +572,7 @@ fn bench3() {
         let needed = (1.0 / 60.0 / dt as f64).ceil();
         let fresh = Solver3::new(&ctx.device, Scene3::build(Scene3Config { dx, ..Default::default() }));
         let k = fresh.profile_kernels(&ctx.device, &ctx.queue, 50);
-        println!(
-            "         kernels: p2g {:.3} ms, grid_update {:.3} ms, g2p {:.3} ms, fused g2p2g {:.3} ms",
-            k[0], k[1], k[2], k[3]
-        );
+        println!("         kernels: p2g {:.3} ms, grid_update {:.3} ms, fused g2p2g {:.3} ms", k[0], k[1], k[2]);
         println!(
             "{dx:>6.2} {:>10} {:>14} {:>10.3} {ms:>12.4} {:>9.0} ({:.1} ms)",
             solver.num_particles,
@@ -545,6 +591,9 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--pst3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
         return pst3(num(1, 15.0), num(2, 42.0), num(3, 0.0) as u8);
+    }
+    if args.iter().any(|a| a == "--bench3-flow") {
+        return bench3_flow();
     }
     if args.iter().any(|a| a == "--bench3") {
         return bench3();

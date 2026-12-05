@@ -325,6 +325,16 @@ impl Scene3 {
             }
         }
 
+        // Order particles like the grid's memory layout (by 4×4×4 node block, then by cell within
+        // it), so neighbouring GPU threads touch the same grid cache lines.
+        let cell_key = |x: &[f32; 3]| {
+            let c = x.map(|v| (v / dx) as u32);
+            let (b, l) = (c.map(|v| v >> 2), c.map(|v| v & 3));
+            let blocks = grid.map(|n| n.div_ceil(4));
+            (((b[2] * blocks[1] + b[1]) * blocks[0] + b[0]) << 6) | (l[2] << 4) | (l[1] << 2) | l[0]
+        };
+        particles.sort_by_cached_key(|p| cell_key(&p.x));
+
         let max_wave = config.layers.iter().map(|l| l.material.wave_speed()).fold(0.0, f32::max);
         let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
         let mass_ref = vol0 * config.layers.iter().map(|l| l.material.density).fold(0.0, f32::max);

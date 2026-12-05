@@ -5,7 +5,7 @@
 // angles are preserved).
 
 const TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
-const TILE = 256;
+export const TILE = 256;
 
 export interface Location {
   name: string;
@@ -24,8 +24,9 @@ export const PRESETS: Location[] = [
 
 /** Slope angle (°) avalanche terrain is searched for. */
 const TARGET_SLOPE_DEG = 38;
-/** How far from the given location to search for suitable terrain (m). */
-const SEARCH_RADIUS = 600;
+/** How far from the given location to search for suitable terrain by default (m): preset
+ *  coordinates are approximate. */
+export const SEARCH_RADIUS = 600;
 
 export interface Patch {
   heights: Float32Array;
@@ -39,7 +40,7 @@ export interface Patch {
 }
 
 /** Web-Mercator pixel coordinates (at zoom z) of a lat/lon. */
-function toPixel(lat: number, lon: number, z: number): [number, number] {
+export function toPixel(lat: number, lon: number, z: number): [number, number] {
   const n = TILE * 2 ** z;
   const x = ((lon + 180) / 360) * n;
   const s = Math.sin((lat * Math.PI) / 180);
@@ -47,7 +48,21 @@ function toPixel(lat: number, lon: number, z: number): [number, number] {
   return [x, y];
 }
 
-async function loadTile(z: number, x: number, y: number): Promise<Float32Array> {
+const tileCache = new Map<string, Promise<Float32Array>>();
+
+/** Elevations (m) of one Terrarium tile, cached (shared by the loader and the map). */
+export function loadTile(z: number, x: number, y: number): Promise<Float32Array> {
+  const key = `${z}/${x}/${y}`;
+  let t = tileCache.get(key);
+  if (!t) {
+    t = fetchTile(z, x, y);
+    t.catch(() => tileCache.delete(key)); // allow a retry
+    tileCache.set(key, t);
+  }
+  return t;
+}
+
+async function fetchTile(z: number, x: number, y: number): Promise<Float32Array> {
   const img = new Image();
   img.crossOrigin = "anonymous";
   img.src = `${TILE_URL}/${z}/${x}/${y}.png`;
@@ -66,12 +81,17 @@ async function loadTile(z: number, x: number, y: number): Promise<Float32Array> 
 
 /** Sample a patch `width` × `width / aspect` metres around (lat, lon), rotated so that its
  *  average downhill direction is along the first axis. */
-export async function fetchPatch(loc: Location, width: number, aspect: number): Promise<Patch> {
+export async function fetchPatch(
+  loc: Location,
+  width: number,
+  aspect: number,
+  searchRadius = SEARCH_RADIUS,
+): Promise<Patch> {
   const z = width <= 500 ? 15 : 14;
   const metresPerPixel = (156543.03392 * Math.cos((loc.lat * Math.PI) / 180)) / 2 ** z;
   const [cx, cy] = toPixel(loc.lat, loc.lon, z);
   // Load every tile within the search area plus the patch's bounding circle.
-  const radiusPx = (SEARCH_RADIUS + 0.75 * width) / metresPerPixel;
+  const radiusPx = (searchRadius + 0.75 * width) / metresPerPixel;
   const tiles = new Map<string, Promise<Float32Array>>();
   for (let ty = Math.floor((cy - radiusPx) / TILE); ty <= Math.floor((cy + radiusPx) / TILE); ty++) {
     for (let tx = Math.floor((cx - radiusPx) / TILE); tx <= Math.floor((cx + radiusPx) / TILE); tx++) {
@@ -124,10 +144,10 @@ export async function fetchPatch(loc: Location, width: number, aspect: number): 
   };
   // Search nearby for the patch whose mean slope is closest to typical avalanche terrain.
   let best = { e: 0, n: 0, err: Infinity };
-  const searchStep = SEARCH_RADIUS / 4;
-  for (let e = -SEARCH_RADIUS; e <= SEARCH_RADIUS; e += searchStep) {
-    for (let no = -SEARCH_RADIUS; no <= SEARCH_RADIUS; no += searchStep) {
-      if (Math.hypot(e, no) > SEARCH_RADIUS) continue;
+  const searchStep = searchRadius / 4;
+  for (let e = -searchRadius; e <= searchRadius; e += searchStep) {
+    for (let no = -searchRadius; no <= searchRadius; no += searchStep) {
+      if (Math.hypot(e, no) > searchRadius) continue;
       const [ge, gn] = meanGradient(e, no, 6);
       const slope = (Math.atan(Math.hypot(ge, gn)) * 180) / Math.PI;
       // Prefer the target slope, then staying close to the requested spot.

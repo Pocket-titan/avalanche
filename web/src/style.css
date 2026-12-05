@@ -134,3 +134,18 @@ p[hidden] { display: none; }
 .row2[hidden], button[hidden], label[hidden] { display: none; }
 input[type="range"]:disabled { opacity: 0.4; }
 .terrain[hidden], .section[hidden] { display: none; }
+
+/* Terrain map */
+dialog#map-dialog {
+  width: min(900px, 92vw); padding: 14px 16px; border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 10px; background: #111a2b; color: #dfe7f2;
+}
+dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
+.map-head { display: flex; justify-content: space-between; align-items: center; }
+.map-head h2 { margin: 0; }
+#map-canvas { width: 100%; height: min(560px, 62vh); display: block; border-radius: 6px; cursor: crosshair;
+  touch-action: none; margin: 10px 0; }
+.map-foot { display: flex; flex-direction: column; gap: 6px; }
+.legend { display: flex; gap: 12px; font-size: 12.5px; flex-wrap: wrap; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend i { width: 14px; height: 10px; border-radius: 2px; display: inline-block; }

@@ -1,6 +1,7 @@
 import init, { Simulator } from "./wasm/sim_wasm.js";
 import { LayerEditor, fillKindHelp } from "./layers";
 import { PRESETS, fetchPatch } from "./terrain";
+import { PICK_SEARCH, SLOPE_BANDS, SlopeMap } from "./map";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -275,6 +276,7 @@ async function main() {
     $("terrain-custom").hidden = terrainSource.value !== "custom";
   };
   terrainSource.addEventListener("change", () => {
+    searchRadius = undefined;
     if (terrainSource.value === "synthetic") {
       sim.clearRealTerrain();
       terrainStatus.textContent = "";
@@ -284,6 +286,7 @@ async function main() {
     setRealTerrainUi(true);
     if (terrainSource.value !== "custom") loadTerrain();
   });
+  let searchRadius: number | undefined; // undefined: the loader's default (presets)
   const loadTerrain = async () => {
     const preset = PRESETS[Number(terrainSource.value)];
     const loc =
@@ -302,7 +305,7 @@ async function main() {
     terrainStatus.textContent = "Loading elevation data…";
     try {
       // Same footprint aspect as the box (30 m × 12 m).
-      const patch = await fetchPatch(loc, width, 2.5);
+      const patch = await fetchPatch(loc, width, 2.5, searchRadius);
       sim.setRealTerrain(patch.heights, patch.nx, patch.nz, patch.spacing);
       const faces = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(patch.aspectDeg / 45) % 8];
       const moved = patch.movedM > 1 ? ` (steepest suitable patch, ${Math.round(patch.movedM)} m from the location)` : "";
@@ -314,6 +317,44 @@ async function main() {
     }
   };
   $("terrain-load").addEventListener("click", loadTerrain);
+
+  // Slope-angle map to pick a location.
+  const mapDialog = $<HTMLDialogElement>("map-dialog");
+  const mapLoad = $<HTMLButtonElement>("map-load");
+  let picked: [number, number] | null = null;
+  const slopeMap = new SlopeMap($<HTMLCanvasElement>("map-canvas"), (lat, lon) => {
+    picked = [lat, lon];
+    mapLoad.disabled = false;
+    mapLoad.textContent = `Load ${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+  });
+  $("map-legend").innerHTML = SLOPE_BANDS.map(
+    (b) => `<span><i style="background: rgb(${b.color.join(",")})"></i>${b.label}</span>`,
+  ).join("");
+  $("terrain-map").addEventListener("click", () => {
+    const lat = Number($<HTMLInputElement>("terrain-lat").value);
+    const lon = Number($<HTMLInputElement>("terrain-lon").value);
+    const preset = PRESETS[Number(terrainSource.value)] ?? PRESETS[0];
+    const start =
+      terrainSource.value === "custom" && Number.isFinite(lat) && Number.isFinite(lon) && (lat || lon)
+        ? { lat, lon }
+        : preset;
+    picked = null;
+    mapLoad.disabled = true;
+    mapLoad.textContent = "Load this spot";
+    mapDialog.showModal();
+    slopeMap.show(start.lat, start.lon, Number($<HTMLSelectElement>("terrain-area").value));
+  });
+  mapLoad.addEventListener("click", () => {
+    if (!picked) return;
+    $<HTMLInputElement>("terrain-lat").value = picked[0].toFixed(5);
+    $<HTMLInputElement>("terrain-lon").value = picked[1].toFixed(5);
+    terrainSource.value = "custom";
+    setRealTerrainUi(true);
+    mapDialog.close();
+    searchRadius = PICK_SEARCH;
+    loadTerrain();
+  });
+  window.addEventListener("resize", () => mapDialog.open && slopeMap.resize());
   $("terrain-area").addEventListener("change", () => terrainSource.value !== "synthetic" && loadTerrain());
 
   // Trigger tools (skier, explosive and cornice are 3D only).

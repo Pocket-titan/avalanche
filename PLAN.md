@@ -416,7 +416,10 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
 - Local releases did not emerge: with ±30% weak-layer variability a 20 m wide box still released
   all or nothing across its width (5–10 m wide cuts either held or released everything). Flank
   formation likely needs larger-scale variability, terrain features or slab-fracture tuning.
-- [ ] A map view to pick the location visually (currently presets + coordinates).
+- [x] Map view to pick the location: a slope-angle map (hillshade + 30–35/35–40/40–45/>45° bands,
+      as on avalanche terrain maps) drawn from the same Terrarium tiles (zoom 10–15, shared tile
+      cache, no extra service or dependency). Drag/scroll/click; the loader then searches only
+      100 m around a map pick (600 m for the approximate presets).
 - [x] Cornice fall trigger: click to drop a rounded 1.5 × 1 × 3 m block (~1 t) of the top layer's
       snow from 1.5 m above the surface. Uses reserved inactive particles (3 slots × 4096 at the
       end of the buffer, reused in turn; excluded from the snowpack statistics), revived by

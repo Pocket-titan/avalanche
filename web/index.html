@@ -89,7 +89,10 @@
             <option value="800">800 m wide (1:27)</option>
           </select>
         </label>
-        <button id="terrain-load" class="small" hidden>Load terrain</button>
+        <div class="buttons">
+          <button id="terrain-map" class="small" title="Pick a slope on a slope-angle map">🗺 Pick on map</button>
+          <button id="terrain-load" class="small" hidden>Load terrain</button>
+        </div>
         <p class="hint" id="terrain-status"></p>
       </div>
 
@@ -155,6 +158,22 @@
       </label>
     </aside>
 
+    <dialog id="map-dialog">
+      <div class="map-head">
+        <h2>Pick terrain</h2>
+        <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+      </div>
+      <canvas id="map-canvas"></canvas>
+      <div class="map-foot">
+        <div class="legend" id="map-legend"></div>
+        <p class="note" id="map-note">Drag to pan, scroll to zoom, click a slope. The loader picks the patch
+          closest to 38° within the dashed circle (100 m); the rectangle is the area it loads.</p>
+        <div class="buttons">
+          <button id="map-load" disabled>Load this spot</button>
+        </div>
+        <p class="note">Elevation: AWS Terrain Tiles (Terrarium; sources include SRTM, EU-DEM and USGS).</p>
+      </div>
+    </dialog>
     <dialog id="help-dialog">
       <form method="dialog"><button class="close" aria-label="Close">×</button></form>
       <h2>How slab avalanches happen</h2>

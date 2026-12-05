@@ -179,7 +179,12 @@ pub struct Scene3Config {
     pub max_flow_speed: f32,
     pub settle_time: f32,
     pub settle_damping: f32,
+    /// Reserved (inactive) particle slots for cornice drops, CORNICE_SLOT particles each.
+    pub cornice_slots: u32,
 }
+
+/// Particles per cornice slot: enough for a ~3 × 1.5 × 1 m block at dx 0.25 (2 particles/axis/cell).
+pub const CORNICE_SLOT: u32 = 4096;
 
 impl Default for Scene3Config {
     /// Calibrated with `sim-native --pst3`: stable when untouched, releases from a
@@ -203,6 +208,7 @@ impl Default for Scene3Config {
             max_flow_speed: 12.0,
             settle_time: 2.0,
             settle_damping: 6.0,
+            cornice_slots: 3,
         }
     }
 }
@@ -334,11 +340,23 @@ impl Scene3 {
             (((b[2] * blocks[1] + b[1]) * blocks[0] + b[0]) << 6) | (l[2] << 4) | (l[1] << 2) | l[0]
         };
         particles.sort_by_cached_key(|p| cell_key(&p.x));
+        // Inactive slots at the end, revived by a cornice drop (sim-core spawn3d.wgsl).
+        let parked = [0.5 * w, 0.5 * h, 0.5 * d];
+        let reserve = (config.cornice_slots * CORNICE_SLOT) as usize;
+        particles.extend(std::iter::repeat_n(
+            ParticleInit3 { x: parked, vol0, material: crate::material_id::DEAD, alpha: 0.0 },
+            reserve,
+        ));
 
         let max_wave = config.layers.iter().map(|l| l.material.wave_speed()).fold(0.0, f32::max);
         let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
         let mass_ref = vol0 * config.layers.iter().map(|l| l.material.density).fold(0.0, f32::max);
         Self { config, terrain, particles, grid, dt, mass_ref }
+    }
+
+    /// Index of the first reserved cornice particle (the reserve runs to the end).
+    pub fn cornice_start(&self) -> u32 {
+        (self.particles.len() - (self.config.cornice_slots * CORNICE_SLOT) as usize) as u32
     }
 
     pub fn material(&self, id: u32) -> &crate::SnowMaterial {
@@ -368,7 +386,9 @@ mod tests {
         let s = Scene3::build(Scene3Config::default());
         let n = s.particles.len();
         assert!(n > 100_000 && n < 600_000, "{n} particles");
-        for p in s.particles.iter().step_by(97) {
+        let snowpack = &s.particles[..s.cornice_start() as usize];
+        assert!(s.particles[snowpack.len()..].iter().all(|p| p.material == crate::material_id::DEAD));
+        for p in snowpack.iter().step_by(97) {
             let d = s.terrain.sdf(p.x);
             assert!(d > 0.0 && d <= s.config.total_thickness() + 1e-4);
             assert!(p.x.iter().zip(s.config.domain).all(|(&c, l)| c > 0.0 && c < l));

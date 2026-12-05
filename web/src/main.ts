@@ -316,12 +316,13 @@ async function main() {
   $("terrain-load").addEventListener("click", loadTerrain);
   $("terrain-area").addEventListener("change", () => terrainSource.value !== "synthetic" && loadTerrain());
 
-  // Trigger tools (skier and explosive are 3D only).
+  // Trigger tools (skier, explosive and cornice are 3D only).
   let tool = 0;
   const TOOL_HINTS = [
     "",
     "Drag a track across the slope; a skier follows it at 6 m/s and loads the snowpack.",
     "Click on the snow to set off a charge.",
+    "Click on the snow to drop a cornice block (~1 t, 3 m wide) onto it from 1.5 m up.",
   ];
   const toolButtons = [...document.querySelectorAll<HTMLButtonElement>("#tools button")];
   const setTool = (t: number) => {

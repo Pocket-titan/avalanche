@@ -417,7 +417,12 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
   all or nothing across its width (5–10 m wide cuts either held or released everything). Flank
   formation likely needs larger-scale variability, terrain features or slab-fracture tuning.
 - [ ] A map view to pick the location visually (currently presets + coordinates).
-- [ ] Cornice fall trigger.
+- [x] Cornice fall trigger: click to drop a rounded 1.5 × 1 × 3 m block (~1 t) of the top layer's
+      snow from 1.5 m above the surface. Uses reserved inactive particles (3 slots × 4096 at the
+      end of the buffer, reused in turn; excluded from the snowpack statistics), revived by
+      `spawn3d.wgsl`. The block shatters into debris on impact. Default snowpack
+      (`sim-native --cornice3 <kPa>`): 15 and 13 kPa hold (≤ 1% of the weak layer fails), 11 kPa
+      releases (97% failed, 60% of the slab sliding).
 - [ ] Mobile/integrated GPU testing.
 
 ---

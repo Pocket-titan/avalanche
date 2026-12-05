@@ -1,6 +1,6 @@
 //! 3D GPU MLS-MPM solver. Same structure and API as the 2D `Solver`.
 
-use sim_model::three::{Scene3, Terrain3};
+use sim_model::three::{CORNICE_SLOT, Scene3, Terrain3};
 use sim_model::{Controls, GRAVITY, Role, SnowMaterial};
 
 use crate::readback::ReadbackRing;
@@ -192,15 +192,32 @@ impl Impulse {
     }
 }
 
+/// Must match `SpawnParams` in spawn3d.wgsl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SpawnParams {
+    center: [f32; 3],
+    start: u32,
+    half: [f32; 3],
+    count: u32,
+    velocity: [f32; 3],
+    material: u32,
+    spacing: f32,
+    seed: u32,
+    _pad: [u32; 2],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct StatsParams {
     num_particles: u32,
     moving_speed: f32,
-    _pad: [u32; 2],
+    reserve_start: u32,
+    _pad: u32,
 }
 
 const _: () = assert!(size_of::<GpuParticle3>() == 112);
+const _: () = assert!(size_of::<SpawnParams>() == 64);
 const _: () = assert!(size_of::<GpuMaterial3>() == 48);
 const _: () = assert!(size_of::<GpuTerrain3>() == 48);
 const _: () = assert!(size_of::<SimParams3>() == 96);
@@ -262,6 +279,12 @@ pub struct Solver3 {
     impulse_params: wgpu::Buffer,
     impulse_group: wgpu::BindGroup,
     impulse: wgpu::ComputePipeline,
+
+    spawn_params: wgpu::Buffer,
+    spawn_group: wgpu::BindGroup,
+    spawn: wgpu::ComputePipeline,
+    /// Next cornice slot to (re)use.
+    next_slot: std::cell::Cell<u32>,
 
     /// Live particles per grid cell (after a 4-word header: grid size, dx), for rendering.
     pub occupancy: wgpu::Buffer,
@@ -367,7 +390,8 @@ impl Solver3 {
         let cut_group =
             bind_at(device, &cut_layout, &[(0, &cut_params), (1, &particles), (2, &segments), (15, &heightmap)]);
 
-        let stats_params = StatsParams { num_particles, moving_speed: MOVING_SPEED, _pad: [0; 2] };
+        let stats_params =
+            StatsParams { num_particles, moving_speed: MOVING_SPEED, reserve_start: scene.cornice_start(), _pad: 0 };
         let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM);
         let stats_buffer = empty("stats3", size_of::<GpuStats>() as u64, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let module = shader::module3(device, "stats3d.wgsl", include_str!("../shaders/stats3d.wgsl"));
@@ -386,6 +410,17 @@ impl Solver3 {
         let (impulse_layout, mut impulse) =
             pipelines_for_module(device, "impulse3d.wgsl", &module, &[uniform(0), storage(1, false)], &["impulse"]);
         let impulse_group = bind(device, &impulse_layout, &[&impulse_params, &particles]);
+
+        let spawn_params = empty("spawn params", size_of::<SpawnParams>() as u64, U::UNIFORM | U::COPY_DST);
+        let module = shader::module3(device, "spawn3d.wgsl", include_str!("../shaders/spawn3d.wgsl"));
+        let (spawn_layout, mut spawn) = pipelines_for_module(
+            device,
+            "spawn3d.wgsl",
+            &module,
+            &[uniform(0), storage(1, false), storage(2, true)],
+            &["spawn"],
+        );
+        let spawn_group = bind(device, &spawn_layout, &[&spawn_params, &particles, &materials]);
 
         let mut header = grid.to_vec();
         header.push(scene.config.dx.to_bits());
@@ -427,6 +462,10 @@ impl Solver3 {
             impulse_params,
             impulse_group,
             impulse: impulse.pop().unwrap(),
+            spawn_params,
+            spawn_group,
+            spawn: spawn.pop().unwrap(),
+            next_slot: std::cell::Cell::new(0),
             occupancy,
             occupancy_group,
             occupancy_count: occupancy_count.pop().unwrap(),
@@ -525,6 +564,47 @@ impl Solver3 {
             pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
         }
         self.stats_readback.copy_from(encoder, &self.stats_buffer);
+    }
+
+    /// Drop a rounded block of snow (a broken-off cornice) centred at `center` with half-size
+    /// `half` (m), made of layer `material` and moving at `velocity`. Reuses the reserved
+    /// particle slots in turn; returns false when the scene has none (or the block is too big).
+    pub fn record_spawn(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        center: [f32; 3],
+        half: [f32; 3],
+        velocity: [f32; 3],
+        material: u32,
+    ) -> bool {
+        let slots = self.scene.config.cornice_slots;
+        let spacing = self.scene.config.dx / self.scene.config.ppc_axis as f32;
+        let cells: u32 = half.iter().map(|h| (2.0 * h / spacing).ceil() as u32).product();
+        if slots == 0 || cells > CORNICE_SLOT {
+            return false;
+        }
+        let slot = self.next_slot.get();
+        self.next_slot.set((slot + 1) % slots);
+        let params = SpawnParams {
+            center,
+            start: self.scene.cornice_start() + slot * CORNICE_SLOT,
+            half,
+            count: CORNICE_SLOT,
+            velocity,
+            material,
+            spacing,
+            seed: slot,
+            _pad: [0; 2],
+        };
+        queue.write_buffer(&self.spawn_params, 0, bytemuck::bytes_of(&params));
+        self.grid_stale.set(true);
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("spawn3d"), timestamp_writes: None });
+        pass.set_pipeline(&self.spawn);
+        pass.set_bind_group(0, &self.spawn_group, &[]);
+        pass.dispatch_workgroups(CORNICE_SLOT.div_ceil(64), 1, 1);
+        true
     }
 
     /// Recount live particles per grid cell (renderer culling of buried particles).

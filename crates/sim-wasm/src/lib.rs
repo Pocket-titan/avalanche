@@ -262,12 +262,13 @@ impl Simulator {
         self.inner.brush.weak_only = on;
     }
 
-    /// Pointer tool: 0 = saw, 1 = skier, 2 = explosive (skier/explosive are 3D only).
+    /// Pointer tool: 0 = saw, 1 = skier, 2 = explosive, 3 = cornice (all but the saw are 3D only).
     #[wasm_bindgen(js_name = setTool)]
     pub fn set_tool(&mut self, tool: u32) {
         self.inner.tool = match tool {
             1 => sim_core::Tool::Skier,
             2 => sim_core::Tool::Explosive,
+            3 => sim_core::Tool::Cornice,
             _ => sim_core::Tool::Saw,
         };
     }

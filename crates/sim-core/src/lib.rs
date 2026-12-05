@@ -82,9 +82,14 @@ pub enum Tool {
     Skier,
     /// Click to set off a charge (3D).
     Explosive,
+    /// Click to drop a broken-off cornice block onto the slope (3D).
+    Cornice,
 }
 
 /// Skier load: ~80 kg + skis, spread through the top of the snowpack under the skis.
+/// Cornice block half-size (m: along the fall line, up, across) and drop height above the snow.
+const CORNICE_HALF: [f32; 3] = [0.75, 0.5, 1.5];
+const CORNICE_DROP: f32 = 1.5;
 const SKIER_SPEED: f32 = 6.0; // m/s
 const SKIER_RADIUS: f32 = 0.7; // m
 const SKIER_DEPTH: f32 = 0.3; // load centre below the snow surface (m)
@@ -292,6 +297,7 @@ pub struct Simulator {
     pub tool: Tool,
     skier: Option<Skier>,
     pending_explosions: Vec<[f32; 3]>,
+    pending_cornices: Vec<[f32; 3]>,
     /// Snowpack at rest: no simulation until something happens (cut, trigger, reset, rebuild).
     asleep: bool,
     /// How long the snowpack has been quiet (s).
@@ -348,6 +354,7 @@ impl Simulator {
             tool: Tool::default(),
             skier: None,
             pending_explosions: Vec::new(),
+            pending_cornices: Vec::new(),
             asleep: false,
             quiet_time: 0.0,
             quiet_ref: (0, 0, 0),
@@ -404,6 +411,7 @@ impl Simulator {
         self.ms_per_substep = 0.0;
         self.skier = None;
         self.pending_explosions.clear();
+        self.pending_cornices.clear();
         self.wake();
     }
 
@@ -542,6 +550,7 @@ impl Simulator {
             || self.pointer.is_some()
             || self.skier.is_some()
             || !self.pending_explosions.is_empty()
+            || !self.pending_cornices.is_empty()
             || self.pending_reset;
         let Some(s) = self.world.solver().stats() else { return };
         let r = (s.weak_failed, s.slab_moving, s.removed);
@@ -573,6 +582,7 @@ impl Simulator {
             Tool::Saw => self.push_cut(h, h),
             // Queued until settling finishes (applied in record_triggers).
             Tool::Explosive => self.pending_explosions.push(h),
+            Tool::Cornice => self.pending_cornices.push(h),
             Tool::Skier => self.skier = Some(Skier { path: vec![h], s: 0.0, recording: true }),
         }
     }
@@ -595,7 +605,7 @@ impl Simulator {
                     sk.path.push(h);
                 }
             }
-            Tool::Explosive => {}
+            Tool::Explosive | Tool::Cornice => {}
         }
         if let Some(p) = &mut self.pointer {
             p.last = hit;
@@ -865,7 +875,7 @@ impl Simulator {
         self.frame += 1;
     }
 
-    /// Explosives and the skier load (3D). One impulse per frame: its parameters are a uniform.
+    /// Explosives, cornice drops and the skier load (3D). One impulse per frame: its parameters are a uniform.
     fn record_triggers(&mut self, encoder: &mut wgpu::CommandEncoder, substeps: u32) {
         // Triggers made during settling wait for it to finish (it becomes the reset snapshot).
         if !self.settled {
@@ -876,6 +886,19 @@ impl Simulator {
         if let Some(c) = self.pending_explosions.pop() {
             // ~1 kg charge at the surface: 1 m crater, kick fading out over 3.5 m.
             solver.record_impulse(queue, encoder, Impulse::explosive(c, 1.0, 3.5, 12.0));
+            return;
+        }
+        if let Some(c) = self.pending_cornices.pop() {
+            // A broken-off cornice: a 1.5 × 1 × 3 m block (along × up × across) of the top
+            // layer's snow, ~1 t, released 1.5 m above the surface (hits at ~5–6 m/s).
+            let cfg = &solver.scene.config;
+            let half = CORNICE_HALF;
+            let ceiling = cfg.domain[1] - 4.0 * cfg.dx - half[1];
+            // Keep the block inside the box walls.
+            let inside = |v: f32, k: usize| v.clamp(half[k] + 3.0 * cfg.dx, cfg.domain[k] - half[k] - 3.0 * cfg.dx);
+            let center = [inside(c[0], 0), (c[1] + CORNICE_DROP + half[1]).min(ceiling), inside(c[2], 2)];
+            let top_layer = cfg.layers.len() as u32 - 1;
+            solver.record_spawn(queue, encoder, center, half, [0.0; 3], top_layer);
             return;
         }
         let frame_dt = substeps as f32 * solver.scene.dt;

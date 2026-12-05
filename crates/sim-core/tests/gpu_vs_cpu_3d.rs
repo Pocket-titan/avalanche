@@ -100,7 +100,8 @@ fn gpu3_matches_cpu3_reference() {
 
     run_both(&ctx, &mut gpu, &mut cpu, &mut t, 200);
     let parts = gpu.read_particles(&ctx.device, &ctx.queue);
-    let dead = parts.iter().filter(|p| p.material == material_id::DEAD).count();
+    let snowpack = &parts[..scene.cornice_start() as usize];
+    let dead = snowpack.iter().filter(|p| p.material == material_id::DEAD).count();
     let yielded =
         cpu.particles.iter().zip(&scene.particles).filter(|(c, p)| (c.alpha - p.alpha as f64).abs() > 1e-4).count();
     let (dx, dv, diff) = compare(&parts, &cpu);
@@ -160,7 +161,8 @@ fn explosive_makes_a_crater_and_kicks_snow() {
     solver.record_impulse(&ctx.queue, &mut enc, sim_core::Impulse::explosive(surface, 1.0, 3.5, 12.0));
     ctx.queue.submit(Some(enc.finish()));
     let parts = solver.read_particles(&ctx.device, &ctx.queue);
-    let dead = parts.iter().filter(|p| p.material == sim_model::material_id::DEAD).count();
+    let snowpack = &parts[..scene.cornice_start() as usize];
+    let dead = snowpack.iter().filter(|p| p.material == sim_model::material_id::DEAD).count();
     let kicked = parts.iter().filter(|p| p.v.iter().map(|c| c * c).sum::<f32>().sqrt() > 1.0).count();
     eprintln!("explosive: {dead} removed, {kicked} kicked > 1 m/s");
     assert!(dead > 100 && kicked > 100);
@@ -198,4 +200,44 @@ fn gpu3_matches_cpu3_on_heightmap_terrain() {
         scene.particles.len()
     );
     assert!(dx < 2e-3 && dv < 5e-2);
+}
+
+#[test]
+fn cornice_drop_falls_and_lands() {
+    let Some(ctx) = gpu() else { return };
+    let scene = small_scene(12.0e3);
+    let mut solver = Solver3::new(&ctx.device, scene.clone());
+    let t = scene.terrain.clone();
+    let total = scene.config.total_thickness();
+    let (x, z) = (4.0, 1.5);
+    let top = t.height(x, z) + total;
+    let center = [x, top + 1.5, z];
+    let half = [0.6, 0.4, 0.6];
+    let alive = |parts: &[sim_core::GpuParticle3]| parts.iter().filter(|p| p.material != material_id::DEAD).count();
+    let before = alive(&solver.read_particles(&ctx.device, &ctx.queue));
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    assert!(solver.record_spawn(&ctx.queue, &mut enc, center, half, [0.0; 3], CLASSIC_SLAB));
+    ctx.queue.submit(Some(enc.finish()));
+    let spawned = solver.read_particles(&ctx.device, &ctx.queue);
+    let start = scene.cornice_start() as usize;
+    let block: Vec<_> = spawned[start..].iter().filter(|p| p.material != material_id::DEAD).collect();
+    assert_eq!(alive(&spawned) - before, block.len());
+    assert!(block.len() > 300, "{} particles", block.len());
+    let mean_y = |ps: &[&sim_core::GpuParticle3]| ps.iter().map(|p| p.x[1]).sum::<f32>() / ps.len() as f32;
+    let y0 = mean_y(&block);
+
+    // Fall for 1 s (plastic, full gravity).
+    solver.set_controls(&ctx.queue, sim_model::Controls { gravity_scale: 1.0, damping_rate: 0.0, plastic: true });
+    let steps = (1.0 / scene.dt) as u32;
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record(&mut enc, steps, None);
+    ctx.queue.submit(Some(enc.finish()));
+    let after = solver.read_particles(&ctx.device, &ctx.queue);
+    let block: Vec<_> = after[start..].iter().filter(|p| p.material != material_id::DEAD).collect();
+    let y1 = mean_y(&block);
+    let finite = after.iter().all(|p| p.x.iter().chain(&p.v).all(|c| c.is_finite()));
+    eprintln!("cornice: {} particles, mean y {y0:.2} -> {y1:.2} m (snow top {top:.2} m)", block.len());
+    assert!(finite);
+    assert!(y1 < y0 - 0.8, "block should fall");
+    assert!(y1 > top - 1.0, "block should land on the snow, not sink through it");
 }

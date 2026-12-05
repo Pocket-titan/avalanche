@@ -3,7 +3,7 @@
 struct StatsParams {
     num_particles: u32,
     moving_speed: f32,
-    _pad0: u32,
+    reserve_start: u32, // cornice slots from here on: not part of the snowpack statistics
     _pad1: u32,
 };
 
@@ -30,12 +30,18 @@ fn stats_main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let p = particles[i];
+    let snowpack = i < S.reserve_start;
     if p.material == DEAD {
-        atomicAdd(&stats.removed, 1u);
+        if snowpack {
+            atomicAdd(&stats.removed, 1u);
+        }
         return;
     }
     let speed = length(p.v);
     atomicMax(&stats.max_speed_bits, bitcast<u32>(speed));
+    if !snowpack {
+        return;
+    }
     let role = materials[p.material].role;
     if role == ROLE_SLAB {
         atomicAdd(&stats.slab_alive, 1u);

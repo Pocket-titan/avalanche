@@ -495,6 +495,50 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     }
 }
 
+/// Cornice drop (3D): settle, drop a block like the Cornice tool at 1/3 of the slope, and report
+/// whether the slab releases.
+fn cornice3(weak_p0_kpa: f32) {
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = Scene3Config::default();
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let (dt, terrain) = (solver.scene.dt, solver.scene.terrain.clone());
+    let mut t = 0.0;
+    let run = |solver: &mut Solver3, t: &mut f32, seconds: f32| {
+        let mut left = (seconds / dt) as u32;
+        while left > 0 {
+            let k = left.min(50);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    run(&mut solver, &mut t, config.settle_time);
+    let (x, z) = (0.33 * terrain.x_toe, 0.5 * config.domain[2]);
+    let n = terrain.normal(x, z);
+    let total = config.total_thickness();
+    let surface = [x + n[0] * total, terrain.height(x, z) + n[1] * total, z + n[2] * total];
+    let center = [surface[0], surface[1] + 1.5 + 0.5, surface[2]];
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_spawn(&ctx.queue, &mut enc, center, [0.75, 0.5, 1.5], [0.0; 3], config.layers.len() as u32 - 1);
+    ctx.queue.submit(Some(enc.finish()));
+    for k in 1..=3 {
+        run(&mut solver, &mut t, 2.0);
+        let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+        println!(
+            "weak p0 {weak_p0_kpa} kPa, t = {} s after drop: weak failed {:.1}%, slab moving {:.1}%",
+            2 * k,
+            100.0 * s.weak_failed_fraction(),
+            100.0 * s.moving_fraction()
+        );
+    }
+}
+
 /// Crack propagation speed (3D): saw a full-width band of the weak layer, then track how far
 /// the failed zone (weak-layer particles with damage ≥ 0.5) extends up- and downslope over time.
 fn crack3(weak_p0_kpa: f32, cut_len: f32) {
@@ -804,6 +848,9 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--bench-render") {
         return bench_render(args.get(i + 1).is_some_and(|a| a == "flow"));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--cornice3") {
+        return cornice3(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15.0));
     }
     if let Some(i) = args.iter().position(|a| a == "--crack3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);

@@ -119,6 +119,7 @@ dl.terms dd { margin: 2px 0 0 0; text-align: left; color: #c3cfdf; }
 dialog code { font-size: 12.5px; background: rgba(255,255,255,0.08); padding: 0 4px; border-radius: 3px; }
 dialog .sources { font-size: 12.5px; color: #9fb0c6; }
 .buttons[hidden] { display: none; }
+#tools { display: grid; grid-template-columns: 1fr 1fr; }
 
 .segmented button.active { background: rgba(143, 182, 255, 0.28); border-color: rgba(143, 182, 255, 0.6); }
 #skier { position: fixed; pointer-events: none; font-size: 26px; transform: translate(-50%, -85%);

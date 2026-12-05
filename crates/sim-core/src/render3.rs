@@ -82,6 +82,13 @@ impl Camera3 {
         self.yaw = snapped + turns as f32 * q;
     }
 
+    /// Visible half-height (m) on a screen of the given aspect: `half_height` on landscape
+    /// screens; taller on portrait ones so the visible half-width stays at least `half_height`
+    /// (the whole box fits on a phone held upright).
+    pub fn view_half_height(&self, aspect: f32) -> f32 {
+        self.half_height * (1.0 / aspect.max(1e-3)).max(1.0)
+    }
+
     pub fn zoom(&mut self, factor: f32) {
         self.half_height = (self.half_height * factor).clamp(1.0, 4.0 * self.radius);
     }
@@ -91,8 +98,9 @@ impl Camera3 {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
         let (right, up, _) = self.basis();
         let d = sub(p, self.target);
-        let nx = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / (self.half_height * aspect);
-        let ny = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / self.half_height;
+        let hh = self.view_half_height(aspect);
+        let nx = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / (hh * aspect);
+        let ny = (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]) / hh;
         [(nx * 0.5 + 0.5) * width as f32, (0.5 - ny * 0.5) * height as f32]
     }
 
@@ -102,8 +110,8 @@ impl Camera3 {
         let nx = 2.0 * px[0] / width.max(1) as f32 - 1.0;
         let ny = 1.0 - 2.0 * px[1] / height.max(1) as f32;
         let (right, up, eye) = self.basis();
-        let on_plane =
-            add(self.target, add(scale(right, nx * self.half_height * aspect), scale(up, ny * self.half_height)));
+        let hh = self.view_half_height(aspect);
+        let on_plane = add(self.target, add(scale(right, nx * hh * aspect), scale(up, ny * hh)));
         (add(on_plane, scale(eye, 2.0 * self.radius)), scale(eye, -1.0))
     }
 
@@ -684,7 +692,8 @@ impl Renderer3 {
         let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
         let (right, up, eye) = cam.basis();
         let spacing = scene.config.dx / scene.config.ppc_axis as f32;
-        let half_w = cam.half_height * aspect;
+        let half_h = cam.view_half_height(aspect);
+        let half_w = half_h * aspect;
         let light = self.sun_direction();
         let lr = normalize(cross([0.0, 1.0, 0.0], light));
         let lu = cross(light, lr);
@@ -696,18 +705,18 @@ impl Renderer3 {
             point_size: 2.0 * spacing,
             right_s: scale(right, 1.0 / half_w),
             color_mode: self.color_mode as u32,
-            up_s: scale(up, 1.0 / cam.half_height),
+            up_s: scale(up, 1.0 / half_h),
             terrain_step: TERRAIN_STEP,
             depth_s: scale(eye, 1.0 / (4.0 * cam.radius)),
             snow_scale: snow_size(size)[0] as f32 / size[0].max(1) as f32,
             right,
             half_w,
             up,
-            half_h: cam.half_height,
+            half_h,
             eye,
             radius: cam.radius,
             light,
-            px_per_m: snow_size(size)[1] as f32 / (2.0 * cam.half_height),
+            px_per_m: snow_size(size)[1] as f32 / (2.0 * half_h),
             light_right_s: scale(lr, 1.0 / light_r),
             blur_world: 2.6 * spacing,
             light_up_s: scale(lu, 1.0 / light_r),

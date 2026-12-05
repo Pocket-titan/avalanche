@@ -679,7 +679,10 @@ impl Simulator {
     pub fn pixels_per_metre(&self) -> f32 {
         match &self.world {
             World::Two { camera, .. } => self.presenter.config.width as f32 / camera.extent[0],
-            World::Three { camera, .. } => self.presenter.config.height as f32 / (2.0 * camera.half_height),
+            World::Three { camera, .. } => {
+                let (w, h) = (self.presenter.config.width, self.presenter.config.height);
+                h as f32 / (2.0 * camera.view_half_height(w.max(1) as f32 / h.max(1) as f32))
+            }
         }
     }
 

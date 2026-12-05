@@ -120,6 +120,7 @@ dialog code { font-size: 12.5px; background: rgba(255,255,255,0.08); padding: 0 
 dialog .sources { font-size: 12.5px; color: #9fb0c6; }
 .buttons[hidden] { display: none; }
 #tools { display: grid; grid-template-columns: 1fr 1fr; }
+#tools[hidden] { display: none; }
 
 .segmented button.active { background: rgba(143, 182, 255, 0.28); border-color: rgba(143, 182, 255, 0.6); }
 #skier { position: fixed; pointer-events: none; font-size: 26px; transform: translate(-50%, -85%);
@@ -149,3 +150,39 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 .legend { display: flex; gap: 12px; font-size: 12.5px; flex-wrap: wrap; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .legend i { width: 14px; height: 10px; border-radius: 2px; display: inline-block; }
+
+/* ---- Mobile ---- */
+.mobile-only { display: none; }
+#stats-title { cursor: pointer; }
+#stats.collapsed dl { display: none; }
+#stats.collapsed .title { margin: 0; }
+#stats.collapsed .title::after { content: " ▸"; color: #8c9bb0; }
+
+@media (max-width: 700px) {
+  :root { font-size: 14px; }
+  .mobile-only { display: inline-block; }
+  #status {
+    top: calc(8px + env(safe-area-inset-top)); left: 8px; right: 8px; transform: none;
+    min-width: 0; padding: 6px 10px;
+  }
+  #status-title { font-size: 14px; }
+  #status-detail { font-size: 12px; }
+  #stats {
+    top: calc(64px + env(safe-area-inset-top)); left: 8px; min-width: 0; max-width: 60vw;
+    padding: 6px 10px; font-size: 12px;
+  }
+  #controls {
+    top: auto; left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom));
+    width: auto; max-height: 50vh; padding: 10px;
+  }
+  /* Collapsed: only the top row (☰, Pause, Reset, ?) and the trigger tools stay visible. */
+  #controls.collapsed > :not(.keep) { display: none; }
+  #controls.collapsed { gap: 8px; }
+  button, select { padding: 8px 10px; min-height: 38px; }
+  button.small { padding: 6px 10px; min-height: 34px; }
+  .layer .ops button { min-height: 30px; padding: 2px 7px; }
+  input[type="range"] { height: 28px; }
+  dialog#help-dialog { padding: 14px 16px; font-size: 14px; max-height: 88vh; }
+  dialog#map-dialog { padding: 10px; width: 96vw; }
+  #map-canvas { height: 56vh; }
+}

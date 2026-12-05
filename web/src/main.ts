@@ -62,6 +62,8 @@ async function main() {
   let renderScale = Math.min(window.devicePixelRatio || 1, MAX_SCALE);
   let autoScale = true;
   const dpr = () => renderScale;
+  /** Touch-first device (phones, tablets). */
+  const coarse = window.matchMedia("(pointer: coarse)").matches;
   const sizeCanvas = () => {
     canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr()));
     canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr()));
@@ -129,14 +131,44 @@ async function main() {
   let orbiting = false;
   let lastPos: [number, number] = [0, 0];
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  // Touch: one finger uses the tool; two fingers orbit (move together) and zoom (pinch).
+  const touches = new Map<number, [number, number]>();
+  let gesture = false; // a two-finger gesture is running (until all fingers lift)
+  const touchCentre = () => {
+    const ps = [...touches.values()];
+    return [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2, Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1])];
+  };
+  let lastCentre = [0, 0, 1];
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
+    if (e.pointerType === "touch") {
+      touches.set(e.pointerId, devicePos(e));
+      if (touches.size >= 2) {
+        if (!gesture) sim.pointerUp(); // end the cut the first finger started
+        gesture = true;
+        lastCentre = touchCentre();
+        return;
+      }
+    }
     lastPos = devicePos(e);
     orbiting = e.button === 2 || (e.button === 0 && e.shiftKey);
     if (!orbiting && e.button === 0) sim.pointerDown(...lastPos);
   });
   canvas.addEventListener("pointermove", (e) => {
-    brush.hidden = orbiting || tool !== 0;
+    if (e.pointerType === "touch" && touches.has(e.pointerId)) {
+      touches.set(e.pointerId, devicePos(e));
+      if (gesture) {
+        brush.hidden = true;
+        if (touches.size >= 2) {
+          const c = touchCentre();
+          sim.orbit(c[0] - lastCentre[0], c[1] - lastCentre[1]);
+          if (c[2] > 0 && lastCentre[2] > 0) sim.zoom(lastCentre[2] / c[2]);
+          lastCentre = c;
+        }
+        return;
+      }
+    }
+    brush.hidden = orbiting || tool !== 0 || e.pointerType === "touch";
     brush.style.left = `${e.clientX}px`;
     brush.style.top = `${e.clientY}px`;
     const p = devicePos(e);
@@ -152,13 +184,38 @@ async function main() {
     },
     { passive: false },
   );
-  const up = () => {
+  const up = (e: PointerEvent) => {
+    touches.delete(e.pointerId);
+    if (gesture) {
+      if (touches.size === 0) gesture = false;
+      else if (touches.size >= 2) lastCentre = touchCentre();
+      return;
+    }
     orbiting = false;
     sim.pointerUp();
   };
   canvas.addEventListener("pointerup", up);
   canvas.addEventListener("pointercancel", up);
   canvas.addEventListener("pointerleave", () => (brush.hidden = true));
+
+  // ---- mobile panels ----
+  // On narrow screens the controls are a bottom sheet and the stats a one-line header; both
+  // start collapsed so the simulation stays visible. Tap ☰ / the stats title to expand.
+  const controlsEl = $("controls");
+  const statsEl = $("stats");
+  const narrow = window.matchMedia("(max-width: 700px)");
+  const setCollapsed = (collapsed: boolean) => {
+    controlsEl.classList.toggle("collapsed", collapsed);
+    $("panel-toggle").setAttribute("aria-expanded", String(!collapsed));
+  };
+  $("panel-toggle").addEventListener("click", () => setCollapsed(!controlsEl.classList.contains("collapsed")));
+  $("stats-title").addEventListener("click", () => statsEl.classList.toggle("collapsed"));
+  const applyNarrow = () => {
+    setCollapsed(narrow.matches);
+    statsEl.classList.toggle("collapsed", narrow.matches);
+  };
+  narrow.addEventListener("change", applyNarrow);
+  applyNarrow();
 
   // ---- controls ----
   let paused = false;
@@ -259,7 +316,9 @@ async function main() {
     if (dim !== 3) setTool(0);
     $("saw-hint").textContent =
       dim === 3
-        ? "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom."
+        ? coarse
+          ? "Drag on the slope to cut; hold to cut deeper. Two fingers: orbit, pinch to zoom."
+          : "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom."
         : "Drag to cut. Hold still to cut wider.";
   };
   dimension.addEventListener("change", applyDimension);

@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Avalanche Simulator</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
@@ -18,7 +18,7 @@
     </div>
 
     <aside class="panel" id="stats">
-      <div class="title">Avalanche Simulator</div>
+      <div class="title" id="stats-title">Avalanche Simulator</div>
       <dl>
         <dt>FPS</dt><dd id="fps">–</dd>
         <dt>GPU</dt><dd id="gpu-ms">–</dd>
@@ -38,7 +38,8 @@
     </aside>
 
     <aside class="panel" id="controls">
-      <div class="buttons">
+      <div class="buttons keep">
+        <button id="panel-toggle" class="icon mobile-only" aria-label="Show or hide the controls" aria-expanded="true">☰</button>
         <button id="pause" title="Space">Pause</button>
         <button id="reset" title="R">Reset</button>
         <button id="help" class="icon" title="How avalanches work">?</button>
@@ -52,8 +53,8 @@
         </select>
       </label>
 
-      <div class="section">Trigger</div>
-      <div class="buttons segmented" id="tools">
+      <div class="section keep">Trigger</div>
+      <div class="buttons segmented keep" id="tools">
         <button data-tool="0" class="active" title="Drag to saw the snowpack">Saw</button>
         <button data-tool="1" title="Drag a track across the slope; a skier follows it">⛷ Skier</button>
         <button data-tool="2" title="Click to set off a charge">💥 Explosive</button>

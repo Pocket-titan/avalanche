@@ -43,6 +43,84 @@ struct View3 {
 @group(0) @binding(0) var<uniform> view: View3;
 @group(0) @binding(1) var<storage, read> particles: array<Particle3>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
+// Live particles per grid cell after a header (grid size, bitcast dx); see occupancy3d.wgsl.
+@group(0) @binding(3) var<storage, read> occupancy: array<u32>;
+
+fn cell_count(x: vec3<f32>) -> u32 {
+    let g = vec3<i32>(i32(occupancy[0]), i32(occupancy[1]), i32(occupancy[2]));
+    let c = vec3<i32>(floor(x / bitcast<f32>(occupancy[3])));
+    if any(c < vec3<i32>(0)) || any(c >= g) {
+        return 0u;
+    }
+    return occupancy[4 + (c.z * g.y + c.y) * g.x + c.x];
+}
+
+/// A particle is buried (can't be seen from direction `dir`) when the cells 0.3 m and 0.5 m
+/// towards `dir` are well filled with snow: two or more particle layers cover it. Skipping
+/// these avoids shading the ~10 hidden layers of the snowpack.
+fn buried(x: vec3<f32>, dir: vec3<f32>) -> bool {
+    return cell_count(x + 0.3 * dir) >= 4u && cell_count(x + 0.5 * dir) >= 4u;
+}
+
+// ---- visible-particle lists (compute) --------------------------------------------------
+// visible[0..4] / [4..8]: DrawIndirectArgs for the snow and shadow particle draws, then the
+// snow list and the shadow list (arrayLength(particles) entries each).
+@group(0) @binding(4) var<storage, read> visible: array<u32>;
+@group(1) @binding(5) var<storage, read_write> visible_out: array<atomic<u32>>;
+const VISIBLE_HEADER: u32 = 8u;
+
+// Loose debris in flight is a thin, translucent spray in reality: it shouldn't cast hard
+// shadows. Intact snow (including the sliding slab) still does.
+fn casts_shadow(p: Particle3) -> bool {
+    return !(p.damage >= 1.0 && length(p.v) > 1.5) && !buried(p.x, view.light);
+}
+
+var<workgroup> wg_count: array<atomic<u32>, 2>;
+var<workgroup> wg_base: array<u32, 2>;
+
+@compute @workgroup_size(256)
+fn cull(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let n = arrayLength(&particles);
+    if lid == 0u {
+        atomicStore(&wg_count[0], 0u);
+        atomicStore(&wg_count[1], 0u);
+    }
+    if id.x == 0u {
+        atomicStore(&visible_out[0], 6u); // vertices per quad
+        atomicStore(&visible_out[4], 6u);
+    }
+    workgroupBarrier();
+    var eye = false;
+    var sun = false;
+    if id.x < n {
+        let p = particles[id.x];
+        if p.material != DEAD {
+            eye = !buried(p.x, view.eye);
+            sun = casts_shadow(p);
+        }
+    }
+    // Reserve list space once per workgroup rather than per particle.
+    var slot_eye = 0u;
+    var slot_sun = 0u;
+    if eye {
+        slot_eye = atomicAdd(&wg_count[0], 1u);
+    }
+    if sun {
+        slot_sun = atomicAdd(&wg_count[1], 1u);
+    }
+    workgroupBarrier();
+    if lid == 0u {
+        wg_base[0] = atomicAdd(&visible_out[1], atomicLoad(&wg_count[0]));
+        wg_base[1] = atomicAdd(&visible_out[5], atomicLoad(&wg_count[1]));
+    }
+    workgroupBarrier();
+    if eye {
+        atomicStore(&visible_out[VISIBLE_HEADER + wg_base[0] + slot_eye], id.x);
+    }
+    if sun {
+        atomicStore(&visible_out[VISIBLE_HEADER + n + wg_base[1] + slot_sun], id.x);
+    }
+}
 
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
@@ -284,13 +362,8 @@ fn shadow_wall_vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32
 
 @vertex
 fn shadow_particle_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> {
-    let p = particles[ii];
-    // Loose debris in flight is a thin, translucent spray in reality: it shouldn't cast hard
-    // shadows. Intact snow (including the sliding slab) still does.
-    let airborne = p.damage >= 1.0 && length(p.v) > 1.5;
-    if p.material == DEAD || airborne {
-        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    }
+    // Instances index the shadow list (live, shadow-casting, not buried from the sun).
+    let p = particles[visible[VISIBLE_HEADER + arrayLength(&particles) + ii]];
     let c = QUAD[vi] * 2.0 - 1.0;
     // Slightly smaller than the visible sprite so the surface doesn't self-shadow its bumps.
     let r = 0.35 * view.point_size;
@@ -336,15 +409,15 @@ fn particle_albedo(p: Particle3) -> vec3<f32> {
 
 @vertex
 fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PtOut {
-    let p = particles[ii];
+    // Instances index the snow list (live particles not buried from the eye).
+    let p = particles[visible[VISIBLE_HEADER + ii]];
     var out: PtOut;
-    if p.material == DEAD {
-        out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-        return out;
-    }
     let c = QUAD[vi] * 2.0 - 1.0;
     let r = 0.5 * view.point_size;
-    out.pos = to_clip(p.x + (view.right * c.x + view.up * c.y) * r);
+    // The quad sits at the sphere's front so the hardware depth test needs no per-fragment
+    // depth: writing frag_depth would disable hidden-surface removal on tile-based GPUs, and
+    // every buried particle layer would be shaded.
+    out.pos = to_clip(p.x + (view.right * c.x + view.up * c.y + view.eye) * r);
     out.local = c;
     out.albedo = particle_albedo(p);
     out.eye_depth = dot(p.x - view.look_at, view.eye);
@@ -354,7 +427,6 @@ fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Pt
 struct PtFrag {
     @location(0) eye_depth: f32,
     @location(1) albedo: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
 };
 
 @fragment
@@ -368,7 +440,6 @@ fn pt_fs(in: PtOut) -> PtFrag {
     var out: PtFrag;
     out.eye_depth = e;
     out.albedo = vec4<f32>(in.albedo, 1.0);
-    out.depth = 0.5 - e / (4.0 * view.radius);
     return out;
 }
 

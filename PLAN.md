@@ -349,8 +349,33 @@ time to **90–100% of real time at 120 fps**, ~12 ms GPU per frame at 1.5× ren
   unchanged scene pass, particles/blur/composite got ~3× cheaper.
 - Note for measuring: GPU timings vary a lot with other GPU-heavy apps running; compare passes
   within one run, or use interleaved A/B binaries natively.
-- Next levers if needed: sorted particles + shared-memory scatter, shadow-map caching while
-  only part of the scene moves, a cheaper AO (fewer taps or half-res).
+
+### Performance pass 3 ✅
+Measured natively on M5 Pro with nothing else using the GPU (`--bench3`, `--bench3-flow`,
+`--bench-render [flow]`; interleaved A/B binaries).
+- Simulation: **0.65 → 0.54 ms/substep** (3D default, 387k particles).
+  - Particle 160 → 112 bytes: no cached stress (computed in the fused kernel, recomputed from F
+    in the standalone p2g), C/F packed without padding.
+  - The grid carries the last substep's scatter into the next frame (one p2g less per frame);
+    cuts/triggers/reset mark it stale.
+  - Particles sorted by grid block at build time (−10%); during a full avalanche the order
+    degrades only ~3%, so no GPU re-sort.
+  - Scatter marks only its base block; grid_update checks itself + 7 lower neighbours
+    (ping-pong flag buffers).
+  - Rejected: workgroup-memory scatter window (+45% on Apple GPUs: barriers/occupancy cost more
+    than the global atomics it saves), block-linear grid layout (+4%), branchy 1–8 block marks.
+- Rendering: **3.85 → 1.83 ms/frame** at 1920×1200 (2880×1800: 4.51 → 2.60).
+  - The cost was per-particle (almost resolution-independent): all ~12 particle layers of the
+    snowpack were drawn, and with `discard` every one was shaded.
+  - **Buried-particle culling**: a compute pass counts live particles per grid cell; a cull pass
+    keeps a particle only if the cells 0.3 m and 0.5 m towards the eye (snow list) or the sun
+    (shadow list) aren't both filled, and writes compact lists + indirect draw args. Images
+    match the unculled renderer except subpixel noise at the cut faces.
+  - The particle quad sits at the sphere front; no `frag_depth` write (keeps early depth test).
+  - Per-pass GPU timestamps are unreliable on Apple's tile-based GPUs for render passes
+    (overlap); trust wall-clock totals and ablations.
+- Remaining per 60 Hz frame (1920×1200): sim ~3.8 ms (7 substeps) + render ~1.8 ms. Next levers:
+  bake the procedural soil (scene pass ~0.5 ms), fewer substeps via a stiffness-aware dt.
 
 Triggers added: skier (drawn track, 6 m/s, person-sized load) and explosive (crater + radial
 kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (buttons, Q/E).

@@ -262,6 +262,11 @@ pub struct Solver3 {
     impulse_params: wgpu::Buffer,
     impulse_group: wgpu::BindGroup,
     impulse: wgpu::ComputePipeline,
+
+    /// Live particles per grid cell (after a 4-word header: grid size, dx), for rendering.
+    pub occupancy: wgpu::Buffer,
+    occupancy_group: wgpu::BindGroup,
+    occupancy_count: wgpu::ComputePipeline,
 }
 
 impl Solver3 {
@@ -382,6 +387,20 @@ impl Solver3 {
             pipelines_for_module(device, "impulse3d.wgsl", &module, &[uniform(0), storage(1, false)], &["impulse"]);
         let impulse_group = bind(device, &impulse_layout, &[&impulse_params, &particles]);
 
+        let mut header = grid.to_vec();
+        header.push(scene.config.dx.to_bits());
+        header.resize(4 + grid_nodes as usize, 0);
+        let occupancy = init("occupancy3", bytemuck::cast_slice(&header), U::STORAGE | U::COPY_DST);
+        let module = shader::module3(device, "occupancy3d.wgsl", include_str!("../shaders/occupancy3d.wgsl"));
+        let (occupancy_layout, mut occupancy_count) = pipelines_for_module(
+            device,
+            "occupancy3d.wgsl",
+            &module,
+            &[storage(0, true), storage(1, false)],
+            &["count"],
+        );
+        let occupancy_group = bind(device, &occupancy_layout, &[&particles, &occupancy]);
+
         Self {
             num_particles,
             particles,
@@ -408,6 +427,9 @@ impl Solver3 {
             impulse_params,
             impulse_group,
             impulse: impulse.pop().unwrap(),
+            occupancy,
+            occupancy_group,
+            occupancy_count: occupancy_count.pop().unwrap(),
             scene,
         }
     }
@@ -503,6 +525,19 @@ impl Solver3 {
             pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
         }
         self.stats_readback.copy_from(encoder, &self.stats_buffer);
+    }
+
+    /// Recount live particles per grid cell (renderer culling of buried particles).
+    pub fn record_occupancy(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.occupancy, 16, None);
+        if self.num_particles == 0 {
+            return;
+        }
+        let mut pass = encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("occupancy3d"), timestamp_writes: None });
+        pass.set_pipeline(&self.occupancy_count);
+        pass.set_bind_group(0, &self.occupancy_group, &[]);
+        pass.dispatch_workgroups(self.num_particles.div_ceil(256), 1, 1);
     }
 
     pub fn begin_frame(&mut self) {

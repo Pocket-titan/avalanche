@@ -24,7 +24,7 @@ pub use solver3::{CutSegment3, GpuParticle3, Impulse, Solver3, initial_particles
 pub use timer::GpuTimer;
 
 use render::Renderer;
-use render3::Renderer3;
+pub use render3::Renderer3;
 
 /// Which simulation the [`Simulator`] runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

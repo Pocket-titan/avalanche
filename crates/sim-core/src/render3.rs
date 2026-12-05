@@ -174,6 +174,8 @@ struct ViewUniforms3 {
 const _: () = assert!(size_of::<ViewUniforms3>() == 256);
 
 const SHADOW_SIZE: u32 = 2048;
+/// Words before the lists in the visible-particle buffer: two DrawIndirectArgs.
+const VISIBLE_HEADER: u32 = 8;
 /// Resolution of the snow-surface textures relative to the screen. The smoothed surface has no
 /// fine detail, so half resolution looks the same at a quarter of the cost.
 pub const SNOW_SCALE: f32 = 0.5;
@@ -213,6 +215,10 @@ pub struct Renderer3 {
     shadow_terrain: wgpu::RenderPipeline,
     shadow_walls: wgpu::RenderPipeline,
     shadow_particles: wgpu::RenderPipeline,
+    cull: wgpu::ComputePipeline,
+    cull_group: wgpu::BindGroup,
+    cull_group0: wgpu::BindGroup,
+    visible: wgpu::Buffer,
     sky: wgpu::RenderPipeline,
     terrain: wgpu::RenderPipeline,
     walls: wgpu::RenderPipeline,
@@ -237,7 +243,7 @@ pub struct Renderer3 {
 fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
         count: None,
     }
@@ -322,13 +328,62 @@ impl Renderer3 {
                 buffer_entry(0, wgpu::BufferBindingType::Uniform),
                 buffer_entry(1, ro),
                 buffer_entry(2, ro),
+                buffer_entry(3, ro),
+                buffer_entry(4, ro),
                 buffer_entry(15, ro),
             ],
+        });
+
+        // Visible-particle lists: two indirect draw commands (snow, shadow), then the snow list
+        // and the shadow list (n entries each). Filled by the `cull` compute pass every frame.
+        let n = solver.num_particles.max(1) as u64;
+        let visible = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible particles"),
+            size: (VISIBLE_HEADER as u64 + 2 * n) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let group0 = crate::solver::bind_at(
             device,
             &layout0,
-            &[(0, &uniforms), (1, &solver.particles), (2, &solver.materials), (15, &solver.heightmap)],
+            &[
+                (0, &uniforms),
+                (1, &solver.particles),
+                (2, &solver.materials),
+                (3, &solver.occupancy),
+                (4, &visible),
+                (15, &solver.heightmap),
+            ],
+        );
+        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render3 cull"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ..buffer_entry(5, wgpu::BufferBindingType::Storage { read_only: false })
+            }],
+        });
+        let cull_group = crate::solver::bind_at(device, &cull_layout, &[(5, &visible)]);
+        // The cull pass writes `visible`, so its group 0 leaves out the read-only binding.
+        let cull_layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render3 cull view"),
+            entries: &[
+                buffer_entry(0, wgpu::BufferBindingType::Uniform),
+                buffer_entry(1, ro),
+                buffer_entry(2, ro),
+                buffer_entry(3, ro),
+                buffer_entry(15, ro),
+            ],
+        });
+        let cull_group0 = crate::solver::bind_at(
+            device,
+            &cull_layout0,
+            &[
+                (0, &uniforms),
+                (1, &solver.particles),
+                (2, &solver.materials),
+                (3, &solver.occupancy),
+                (15, &solver.heightmap),
+            ],
         );
 
         let shadow_view = device
@@ -390,6 +445,14 @@ impl Renderer3 {
             })
         };
         let layout_shadow_pass = make_layout(&[Some(&layout0)]);
+        let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cull3"),
+            layout: Some(&make_layout(&[Some(&cull_layout0), Some(&cull_layout)])),
+            module: &module,
+            entry_point: Some("cull"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let layout_main = make_layout(&[Some(&layout0), Some(&layout_shadow)]);
         let layout_screen = make_layout(&[Some(&layout0), Some(&layout_shadow), Some(&screen_layout)]);
 
@@ -442,6 +505,10 @@ impl Renderer3 {
             shadow_terrain: shadow("shadow terrain", "shadow_terrain_vs"),
             shadow_walls: shadow("shadow walls", "shadow_wall_vs"),
             shadow_particles: shadow("shadow particles", "shadow_particle_vs"),
+            cull,
+            cull_group,
+            cull_group0,
+            visible,
             sky: build(
                 &layout_main,
                 PipelineSpec {
@@ -683,6 +750,18 @@ impl Renderer3 {
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let no_snow = wgpu::LoadOp::Clear(wgpu::Color { r: NO_SNOW, g: 0.0, b: 0.0, a: 0.0 });
 
+        // 0. Particles per cell, then the lists of particles that aren't buried (from the eye
+        //    and from the sun) with their indirect draw commands.
+        solver.record_occupancy(encoder);
+        if n > 0 {
+            encoder.clear_buffer(&self.visible, 0, Some(VISIBLE_HEADER as u64 * 4));
+            let mut pass = encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull3"), timestamp_writes: None });
+            pass.set_pipeline(&self.cull);
+            pass.set_bind_group(0, &self.cull_group0, &[]);
+            pass.set_bind_group(1, &self.cull_group, &[]);
+            pass.dispatch_workgroups(n.div_ceil(256), 1, 1);
+        }
         // 1. Shadow map from the sun.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -699,7 +778,7 @@ impl Renderer3 {
             pass.draw(0..wall_verts, 0..1);
             if n > 0 {
                 pass.set_pipeline(&self.shadow_particles);
-                pass.draw(0..6, 0..n);
+                pass.draw_indirect(&self.visible, 16);
             }
         }
         // 2. Sky, terrain, walls.
@@ -749,7 +828,7 @@ impl Renderer3 {
             pass.set_bind_group(1, &self.group_shadow, &[]);
             if n > 0 {
                 pass.set_pipeline(&self.particles);
-                pass.draw(0..6, 0..n);
+                pass.draw_indirect(&self.visible, 0);
             }
         }
         // 4–6. Bilateral blur (two separable passes) and composite.

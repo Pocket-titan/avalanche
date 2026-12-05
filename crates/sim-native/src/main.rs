@@ -544,6 +544,126 @@ fn bench3_flow() {
     }
 }
 
+/// Headless 3D render benchmark: per-pass GPU times at a few resolutions, for the settled
+/// snowpack and (optionally, `--bench-render flow`) mid-avalanche with powder.
+fn bench_render(flow: bool) {
+    use sim_core::{Camera3, CutSegment3, GpuTimer, Renderer3};
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    assert!(ctx.timestamps, "needs timestamp queries");
+    let config = Scene3Config::default();
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let dt = solver.scene.dt;
+    let mut t = 0.0;
+    let mut run = |solver: &mut Solver3, seconds: f32| {
+        let mut left = (seconds / dt) as u32;
+        while left > 0 {
+            let k = left.min(50);
+            solver.set_controls(&ctx.queue, config.controls_at(t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    run(&mut solver, config.settle_time);
+    if flow {
+        let terrain = solver.scene.terrain.clone();
+        let x0 = 0.4 * terrain.x_toe;
+        let g = |z: f32| [x0, terrain.height(x0, z), z];
+        let seg = CutSegment3::new(g(0.0), g(config.domain[2]), 1.0, f32::INFINITY, config.layers.weak_mask());
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        solver.record_cut(&ctx.queue, &mut enc, &[seg]);
+        ctx.queue.submit(Some(enc.finish()));
+        run(&mut solver, 7.0);
+    }
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer3::new(&ctx.device, format, &solver);
+    let camera = Camera3::fit(config.domain);
+    let mut timer = GpuTimer::new(&ctx.device, &ctx.queue, 12);
+    println!("{} particles, {}", solver.num_particles, if flow { "mid-avalanche" } else { "settled" });
+    for size in [[1280u32, 800u32], [1920, 1200], [2880, 1800]] {
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bench target"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut sums: Vec<(&'static str, f32)> = Vec::new();
+        let frames = 60;
+        let mut wall = 0.0;
+        for f in 0..frames + 10 {
+            let t0 = Instant::now();
+            timer.begin_frame();
+            if f >= 10 {
+                for &(l, ms) in timer.last_passes() {
+                    match sums.iter_mut().find(|(m, _)| *m == l) {
+                        Some(e) => e.1 += ms,
+                        None => sums.push((l, ms)),
+                    }
+                }
+            }
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            renderer.prepare(&ctx.queue, size, &camera, &solver, 1.0 / 60.0, flow);
+            renderer.draw(&ctx.device, &mut enc, &view, size, &solver, Some(&mut timer));
+            timer.resolve(&mut enc);
+            ctx.queue.submit(Some(enc.finish()));
+            timer.after_submit();
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            if f >= 10 {
+                wall += t0.elapsed().as_secs_f64() * 1e3;
+            }
+        }
+        println!("{:>4}x{:<4} wall {:.2} ms/frame", size[0], size[1], wall / frames as f64);
+        // BENCH_IMAGE=path.ppm saves the 1920x1200 frame for visual comparisons.
+        if let (Ok(path), [1920, 1200]) = (std::env::var("BENCH_IMAGE"), size) {
+            save_ppm(&ctx, &target, size, &path);
+        }
+        let total: f32 = sums.iter().map(|s| s.1).sum::<f32>() / frames as f32;
+        let parts: Vec<String> = sums.iter().map(|(l, ms)| format!("{l} {:.2}", ms / frames as f32)).collect();
+        println!("{:>4}x{:<4} total {total:.2} ms: {}", size[0], size[1], parts.join(" · "));
+    }
+}
+
+fn save_ppm(ctx: &GpuContext, texture: &wgpu::Texture, size: [u32; 2], path: &str) {
+    let row = (size[0] * 4).div_ceil(256) * 256;
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("image readback"),
+        size: (row * size[1]) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+        },
+        wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+    );
+    ctx.queue.submit(Some(enc.finish()));
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let data = buffer.slice(..).get_mapped_range().expect("mapped");
+    let mut out = format!("P6 {} {} 255\n", size[0], size[1]).into_bytes();
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let i = (y * row + x * 4) as usize;
+            out.extend_from_slice(&[data[i + 2], data[i + 1], data[i]]); // BGRA → RGB
+        }
+    }
+    std::fs::write(path, out).expect("write image");
+}
+
 /// Headless 3D benchmark.
 fn bench3() {
     use sim_model::three::{Scene3, Scene3Config};
@@ -591,6 +711,9 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--pst3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
         return pst3(num(1, 15.0), num(2, 42.0), num(3, 0.0) as u8);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--bench-render") {
+        return bench_render(args.get(i + 1).is_some_and(|a| a == "flow"));
     }
     if args.iter().any(|a| a == "--bench3-flow") {
         return bench3_flow();

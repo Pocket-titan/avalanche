@@ -130,7 +130,8 @@ sim.stats();                     // fps, particle count, substeps, released mass
   stiffness is scaled down ~10× for the time step (wave speed ∝ √E). Realistic stiffness would
   need ~2.5× more substeps (dt 2.45 → ~1 ms) and a full re-calibration: a possible
   "accuracy mode" for fast GPUs, not the default.
-- Later: compare runout against **AvaFrame** (open-source depth-averaged model) on the same terrain.
+- Runout compared against **AvaFrame** com1DFA (open-source depth-averaged model) on the same bed and
+  release: matches its calibrated small-avalanche friction (see Phase 5).
 - GPU solver matches the `sim-ref` CPU solver within tolerance on small scenes (automated test).
 
 ---
@@ -412,7 +413,41 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       diorama (1:8–1:27; slope angles preserved). Sampled heightmap shared by solver, saw and
       renderer (`heightmap` storage buffer, binding 15); GPU matches the CPU reference on it.
 - [x] More triggers: skier (moving load) and explosive.
-- [ ] Runout validation against AvaFrame.
+- [x] Runout validation against AvaFrame (`tools/avaframe`, `sim-native --runout3`). Default
+      snowpack on a 60 m long box (42° slope to a flat at x = 19.6 m). The weak layer under the
+      whole slope is removed at t = 0 (an instantaneous release, as in a depth-averaged model):
+      a 1.04 m thick slab, about 83 t. AvaFrame com1DFA 2.2.16 then runs on the same bed (ground
+      plus the snow that stayed put, with side walls) and release, at 0.5 m mesh:
+
+      | model | runout x (m) | past toe | peak mean v (m/s) | stops (s) |
+      |---|---|---|---|---|
+      | simulator, before (rate-independent debris, 35°) | 23.0 | 3.4 | 1.9 | ~8 |
+      | **simulator, now** (debris 35° → 12°, half at 0.5 /s) | **42.5** | **22.9** | **3.7** | **8.2** |
+      | AvaFrame Coulomb μ 0.70 (= 35°) | 26.9 | 7.3 | 1.9 | 21 |
+      | AvaFrame Coulomb μ 0.58 (30°) | 28.4 | 8.8 | 2.7 | — |
+      | **AvaFrame samosAT small** (calibrated, small avalanches) | **42.4** | **22.8** | **4.8** | **10.8** |
+      | AvaFrame Voellmy μ 0.155, ξ 4000 (large-avalanche values) | 58.4 | 38.8 | 6.3 | — |
+
+      - **Finding:** with the same Coulomb friction both models stop in about the same place, but
+        the old simulator was far less mobile than calibrated avalanche models. Its centre-of-mass
+        travel angle was 41°, about 6° steeper than even the 35° residual friction angle. The
+        debris behaved like sliding sand: rate-independent Drucker–Prager, sheared in a band only
+        a cell or two thick next to the anchored base. Neither velocity-weakening *ground*
+        friction (no effect: the ground nodes carry the anchored base layer) nor a lower static
+        residual angle (still sluggish) fixed it.
+      - **Fix: rate-weakening debris friction.** Fully damaged snow keeps its residual
+        Drucker–Prager slope at rest, so deposits and piles hold. It drops towards a dynamic 12°
+        as the shear rate (from the APIC velocity gradient) grows, `m = m_dyn + (m_res − m_dyn) /
+        (1 + γ̇ / 0.5 s⁻¹)`, as flowing snow fluidises (the same reason samosAT and Voellmy have
+        low effective friction). It is in `debris_m` in mpm3d.wgsl and mirrored in sim-ref.
+        Runout now matches samosAT small and the travel angle is 27°.
+      - Release calibration is unchanged (`--pst3`): untouched stable, 1 m cut holds, 2 m
+        releases. The sweep: 12°/2 s⁻¹ → 33.5 m, 12°/0.5 → 42.5 m, 12°/0.2 → 45.5 m, 8°/0.5 →
+        52.5 m. 12° sits between samosAT small (which tends to over-predict for volumes this
+        tiny, ~330 m³) and the steeper travel angles typical of small slab avalanches.
+      - Peak speeds stay ~25% below AvaFrame's. Part of that is the snowpack on the runout flat,
+        which the flow has to push or override: the simulator has it, the depth-averaged run
+        doesn't (only as bed).
 - Local releases did not emerge: with ±30% weak-layer variability a 20 m wide box still released
   all or nothing across its width (5–10 m wide cuts either held or released everything). Flank
   formation likely needs larger-scale variability, terrain features or slab-fracture tuning.

@@ -19,7 +19,7 @@ pub use render3::Camera3;
 
 pub use sim_model::three::{Scene3, Scene3Config};
 pub use sim_model::{Controls, Scene, SceneConfig};
-pub use solver::{CutSegment, GpuParticle, GpuStats, MOVING_SPEED, Solver, initial_particles};
+pub use solver::{CutSegment, GpuParticle, GpuStats, MAX_SEGMENTS, MOVING_SPEED, Solver, initial_particles};
 pub use solver3::{CutSegment3, GpuParticle3, Impulse, Solver3, initial_particles3};
 pub use timer::GpuTimer;
 

@@ -844,6 +844,222 @@ fn bench3() {
     }
 }
 
+/// Runout comparison with AvaFrame (tools/avaframe): instant release of the whole slab on the
+/// slope (the weak layer under it is sawn out at t = 0, like a depth-averaged model's release),
+/// then track the flow until it stops. Writes, to `out_dir`:
+/// - `front.csv`: t, front x (furthest x with ≥ 5 cm of released snow), mean and p99 speed
+/// - `profile.csv`: final deposit thickness of released snow along x (width-averaged)
+/// - `bed.asc`: the surface the slab slides on (ground + snow that didn't move), ESRI ASCII grid
+/// - `release.txt`: release rectangle, slope-normal thickness, density, mass
+/// The domain is lengthened (`length` m, default 60) so the flow stops before the end wall.
+fn runout3(length: f32, seconds: f32, out_dir: &str) {
+    use sim_core::CutSegment3;
+    use sim_model::three::{Scene3, Scene3Config};
+    use std::fmt::Write as _;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = Scene3Config::default();
+    config.domain[0] = length;
+    // DEBRIS_DYN=<deg> / DEBRIS_RATE=<1/s>: override the rate-weakening debris friction.
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+    config.debris_friction_dyn_deg = env("DEBRIS_DYN").unwrap_or(config.debris_friction_dyn_deg);
+    config.debris_weakening_rate = env("DEBRIS_RATE").unwrap_or(config.debris_weakening_rate);
+    println!("debris friction: residual at rest → {}° when sheared fast (half at {} 1/s)", config.debris_friction_dyn_deg, config.debris_weakening_rate);
+    let scene = Scene3::build(config.clone());
+    let live = scene.cornice_start() as usize;
+    let densities: Vec<f32> = config.layers.iter().map(|l| l.material.density).collect();
+    let spacing = config.dx / config.ppc_axis as f32;
+    let mut solver = Solver3::new(&ctx.device, scene);
+    let (dt, terrain) = (solver.scene.dt, solver.scene.terrain.clone());
+    let d = config.domain[2];
+    let mut t = 0.0;
+    let run = |solver: &mut Solver3, t: &mut f32, seconds: f32| {
+        let mut left = (seconds / dt).round() as u32;
+        while left > 0 {
+            let k = left.min(50);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    run(&mut solver, &mut t, config.settle_time);
+    // Saw out the weak layer under the whole slope at once: a lattice of short pieces (the
+    // ground is curved across the slope, so long straight strips would miss the middle).
+    let weak_mask = config.layers.weak_mask();
+    let g = |x: f32, z: f32| [x, terrain.height(x, z), z];
+    let lattice = |x_from: f32, x_to: f32, mask: u32| -> Vec<CutSegment3> {
+        let xs = (0..).map(|i| x_from + 0.5 * i as f32).take_while(|&x| x < x_to);
+        xs.flat_map(|x| (0..(d / 0.5).ceil() as u32).map(move |k| (x, k as f32 * 0.5)))
+            .map(|(x, z)| CutSegment3::new(g(x, z), g(x, z + 0.5), 0.4, f32::INFINITY, mask))
+            .collect()
+    };
+    let mut segs = lattice(0.25, terrain.x_toe, weak_mask);
+    // RUNOUT_CLEAR_FLAT=1: also remove the snow above the base layer on the runout flat, so the
+    // flow isn't held back by the snowpack it runs into (a depth-averaged model has none).
+    if std::env::var("RUNOUT_CLEAR_FLAT").is_ok() {
+        segs.extend(lattice(terrain.x_toe + 0.75, length, ((1u32 << config.layers.len()) - 1) & !1));
+    }
+    for chunk in segs.chunks(sim_core::MAX_SEGMENTS) {
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        solver.record_cut(&ctx.queue, &mut enc, chunk);
+        ctx.queue.submit(Some(enc.finish()));
+    }
+    let start = solver.read_particles(&ctx.device, &ctx.queue);
+    let t0 = t;
+    let mass = |p: &sim_core::GpuParticle3| p.vol0 * densities[p.material as usize];
+    let alive = |p: &sim_core::GpuParticle3| p.material != material_id::DEAD;
+    // Snow extent across the slope (the box walls confine it).
+    let (z_lo, z_hi) = start[..live].iter().filter(|p| alive(p)).fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x[2]), b.max(p.x[2])));
+    let width = z_hi - z_lo + spacing;
+    let bin = 0.5;
+    let nbins = (length / bin).ceil() as usize;
+    let profile = |parts: &[sim_core::GpuParticle3], released: &dyn Fn(usize) -> bool, rho: f32| -> Vec<f32> {
+        let mut m = vec![0.0f32; nbins];
+        for (i, p) in parts[..live].iter().enumerate() {
+            if alive(p) && released(i) {
+                let b = ((p.x[0] / bin) as usize).min(nbins - 1);
+                m[b] += mass(p);
+            }
+        }
+        m.iter().map(|m| m / (rho * bin * width)).collect()
+    };
+    let front_of = |h: &[f32]| h.iter().rposition(|&h| h >= 0.05).map_or(0.0, |b| (b as f32 + 1.0) * bin);
+
+    // Track the flow; "released" is decided at the end (moved > 1 m), so log raw frames first.
+    let every = 0.25;
+    let mut frames: Vec<(f32, Vec<sim_core::GpuParticle3>)> = Vec::new();
+    while t - t0 < seconds {
+        run(&mut solver, &mut t, every);
+        let parts = solver.read_particles(&ctx.device, &ctx.queue);
+        // RUNOUT_PROFILE=1: speed and damage through the depth at mid-slope (x 8–12 m).
+        if std::env::var("RUNOUT_PROFILE").is_ok() && ((t - t0) - 2.0).abs() < 0.13 {
+            let mut bins = [(0.0f32, 0.0f32, 0u32, 0u32); 24];
+            for p in parts[..live].iter().filter(|p| alive(p) && (8.0..12.0).contains(&p.x[0])) {
+                let n = terrain.normal(p.x[0], p.x[2]);
+                let h = (p.x[1] - terrain.height(p.x[0], p.x[2])) * n[1];
+                let k = ((h / 0.125) as usize).min(23);
+                let speed = (p.v[0].powi(2) + p.v[1].powi(2) + p.v[2].powi(2)).sqrt();
+                bins[k] = (bins[k].0 + speed, bins[k].1 + p.damage, bins[k].2 + 1, p.material);
+            }
+            println!("t = {:.2} s: height above ground (m), mean speed, mean damage, material", t - t0);
+            for (k, b) in bins.iter().enumerate().filter(|(_, b)| b.2 > 0) {
+                println!("  {:.3} {:6.2} {:5.2} {}", (k as f32 + 0.5) * 0.125, b.0 / b.2 as f32, b.1 / b.2 as f32, b.3);
+            }
+        }
+        let moving = parts[..live].iter().filter(|p| alive(p) && (p.v[0].powi(2) + p.v[1].powi(2) + p.v[2].powi(2)) > 0.1).count();
+        frames.push((t - t0, parts));
+        if t - t0 > 3.0 && moving < 50 {
+            break;
+        }
+    }
+    let end = &frames.last().expect("frames").1;
+    let released: Vec<bool> = (0..live)
+        .map(|i| {
+            let (a, b) = (&start[i], &end[i]);
+            alive(a) && alive(b) && ((b.x[0] - a.x[0]).powi(2) + (b.x[1] - a.x[1]).powi(2) + (b.x[2] - a.x[2]).powi(2)) > 1.0
+        })
+        .collect();
+    let rel = |i: usize| released[i];
+    let m_rel: f32 = (0..live).filter(|&i| rel(i)).map(|i| mass(&start[i])).sum();
+    let vol_rel: f32 = (0..live).filter(|&i| rel(i)).map(|i| start[i].vol0).sum();
+    let rho = m_rel / vol_rel;
+
+    let mut csv = String::from("t,front_x,mean_speed,p99_speed\n");
+    for (ft, parts) in &frames {
+        let h = profile(parts, &rel, rho);
+        let mut speeds: Vec<(f32, f32)> = (0..live)
+            .filter(|&i| rel(i) && alive(&parts[i]))
+            .map(|i| {
+                let v = parts[i].v;
+                ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(), mass(&parts[i]))
+            })
+            .collect();
+        let mw: f32 = speeds.iter().map(|s| s.1).sum();
+        let mean = speeds.iter().map(|s| s.0 * s.1).sum::<f32>() / mw.max(1e-6);
+        speeds.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let p99 = speeds.get(speeds.len() * 99 / 100).map_or(0.0, |s| s.0);
+        writeln!(csv, "{ft:.2},{:.2},{mean:.2},{p99:.2}", front_of(&h)).unwrap();
+    }
+    // Starting and final state.
+    let mut prof = String::from("x,thickness\n");
+    for (b, h) in profile(end, &rel, rho).iter().enumerate() {
+        writeln!(prof, "{:.2},{h:.4}", (b as f32 + 0.5) * bin).unwrap();
+    }
+
+    // Release: rectangle spanning the released snow's start positions; slope-normal thickness
+    // from its mass over the true (inclined) surface area.
+    let mut xs: Vec<f32> = (0..live).filter(|&i| rel(i)).map(|i| start[i].x[0]).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let (x0, x1) = (xs[xs.len() / 200] - 0.5 * spacing, xs[xs.len() * 199 / 200] + 0.5 * spacing);
+    let zc = 0.5 * d;
+    let steps = 400;
+    let surface_len: f32 = (0..steps)
+        .map(|k| {
+            let (a, b) = (x0 + (x1 - x0) * k as f32 / steps as f32, x0 + (x1 - x0) * (k + 1) as f32 / steps as f32);
+            ((b - a).powi(2) + (terrain.height(b, zc) - terrain.height(a, zc)).powi(2)).sqrt()
+        })
+        .sum();
+    let thickness = m_rel / (rho * surface_len * width);
+    // Centre-of-mass travel angle (start → end): a Coulomb block's equals atan(μ).
+    let com = |parts: &[sim_core::GpuParticle3]| {
+        let mut c = [0.0f32; 2];
+        for i in (0..live).filter(|&i| rel(i)) {
+            let m = mass(&start[i]);
+            c[0] += m * parts[i].x[0];
+            c[1] += m * parts[i].x[1];
+        }
+        [c[0] / m_rel, c[1] / m_rel]
+    };
+    let (ca, cb) = (com(&start), com(end));
+    let travel_deg = ((ca[1] - cb[1]) / (cb[0] - ca[0])).atan().to_degrees();
+    let runout = front_of(&profile(end, &rel, rho));
+    let release = format!(
+        "x0 {x0:.3}\nx1 {x1:.3}\nz0 {:.3}\nz1 {:.3}\nthickness {thickness:.4}\nrho {rho:.1}\nmass {m_rel:.0}\n\
+         x_toe {:.3}\nslope_deg {}\nduration {:.2}\nrunout_x {runout:.2}\ncom_travel_deg {travel_deg:.2}\n",
+        z_lo - 0.5 * spacing,
+        z_hi + 0.5 * spacing,
+        terrain.x_toe,
+        config.slope_deg,
+        frames.last().unwrap().0,
+    );
+
+    // Bed: ground plus the snow that stayed put (initial positions), on a 0.25 m grid.
+    let cell = 0.25;
+    let (ncols, nrows) = ((length / cell).round() as usize, (d / cell).round() as usize);
+    let mut bed = vec![f32::MIN; ncols * nrows];
+    for (i, p) in start[..live].iter().enumerate() {
+        if alive(p) && !rel(i) {
+            let (c, r) = ((p.x[0] / cell) as usize, (p.x[2] / cell) as usize);
+            if c < ncols && r < nrows {
+                let top = p.x[1] + 0.5 * spacing;
+                bed[r * ncols + c] = bed[r * ncols + c].max(top);
+            }
+        }
+    }
+    let mut asc = format!(
+        "ncols {ncols}\nnrows {nrows}\nxllcorner 0\nyllcorner 0\ncellsize {cell}\nnodata_value -9999\n"
+    );
+    for r in (0..nrows).rev() {
+        // ESRI grids start at the top (largest y = our z).
+        let row: Vec<String> = (0..ncols)
+            .map(|c| {
+                let (x, z) = ((c as f32 + 0.5) * cell, (r as f32 + 0.5) * cell);
+                format!("{:.3}", bed[r * ncols + c].max(terrain.height(x, z)))
+            })
+            .collect();
+        asc.push_str(&row.join(" "));
+        asc.push('\n');
+    }
+    std::fs::create_dir_all(out_dir).expect("output dir");
+    for (name, body) in [("front.csv", &csv), ("profile.csv", &prof), ("release.txt", &release), ("bed.asc", &asc)] {
+        std::fs::write(format!("{out_dir}/{name}"), body).expect("write");
+    }
+    println!("{release}");
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
@@ -857,6 +1073,11 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--cornice3") {
         return cornice3(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15.0));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--runout3") {
+        let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
+        let out = args.get(i + 3).map_or("runout3", String::as_str);
+        return runout3(num(1, 60.0), num(2, 40.0), out);
     }
     if let Some(i) = args.iter().position(|a| a == "--crack3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);

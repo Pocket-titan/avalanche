@@ -164,6 +164,13 @@ pub struct Scene3Config {
     /// Bottom to top: base, weak layer, slab.
     pub layers: Snowpack,
     pub ground_friction: f32,
+    /// Friction angle of fast-sheared debris (°). Failed snow keeps each layer's residual friction
+    /// angle at rest (deposits and piles hold) but becomes more fluid as it shears faster, as
+    /// flowing snow does; without this the avalanche moves like sliding sand and stops far short
+    /// of calibrated avalanche models (see PLAN.md, AvaFrame comparison).
+    pub debris_friction_dyn_deg: f32,
+    /// Shear rate at which the debris friction is halfway between residual and dynamic (1/s).
+    pub debris_weakening_rate: f32,
     pub bowl: f32,
     pub roughness: f32,
     /// Spatial variability of weak-layer strength (fraction, e.g. 0.3 = up to +30%). Real weak layers
@@ -199,6 +206,8 @@ impl Default for Scene3Config {
             // slab to the base across it: 0.75 m at dx 0.25.
             layers: Scenario::Classic.snowpack(0.75, 15.0e3),
             ground_friction: 2.0,
+            debris_friction_dyn_deg: 12.0,
+            debris_weakening_rate: 0.5,
             bowl: 0.01,
             roughness: 0.15,
             weak_variability: 0.3,

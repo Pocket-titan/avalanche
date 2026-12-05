@@ -3,3 +3,5 @@ node_modules/
 web/dist/
 web/src/wasm/
 .DS_Store
+tools/avaframe/.venv/
+tools/avaframe/out/

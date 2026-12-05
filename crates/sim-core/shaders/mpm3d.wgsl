@@ -14,6 +14,10 @@ struct SimParams3 {
     friction: f32,
     damping: f32,      // grid velocity factor per substep
     plastic: u32,
+    debris_m_dyn: f32, // Drucker–Prager slope of fast-sheared debris
+    debris_rate: f32,  // shear rate halfway between residual and dynamic debris friction (1/s)
+    _pad0: f32,
+    _pad1: f32,
     terrain: Terrain3,
 };
 
@@ -235,6 +239,15 @@ fn closest_on_ellipse(A: f32, B: f32, u: f32, v: f32) -> vec2<f32> {
     return vec2<f32>(a2 * u / (t + a2), b2 * v / (t + b2));
 }
 
+/// Rate-weakening debris friction: the residual slope at rest, falling towards `debris_m_dyn` as
+/// the shear rate (from the APIC velocity gradient) grows. Mirrors sim-ref three::debris_m.
+fn debris_m(m_res: f32, grad_v: mat3x3<f32>) -> f32 {
+    let d = 0.5 * (grad_v + transpose(grad_v));
+    let rate = sqrt(2.0 * (dot(d[0], d[0]) + dot(d[1], d[1]) + dot(d[2], d[2])));
+    let m_dyn = min(P.debris_m_dyn, m_res);
+    return m_dyn + (m_res - m_dyn) / (1.0 + rate / P.debris_rate);
+}
+
 fn project(p: f32, q: f32, p0: f32, m: Material) -> vec2<f32> {
     if p0 <= 1e-6 {
         return vec2<f32>(0.0);
@@ -268,9 +281,12 @@ fn update_constitutive(p: ptr<function, Particle3>, f: ptr<function, mat3x3<f32>
             if pressure <= 0.0 {
                 eps_new = vec3<f32>(0.0);
                 changed = true;
-            } else if q > m.m_res * pressure {
-                eps_new = dev * (m.m_res * pressure / q) + vec3<f32>(tr / 3.0);
-                changed = true;
+            } else {
+                let m_res = debris_m(m.m_res, unpack_mat3((*p).c));
+                if q > m_res * pressure {
+                    eps_new = dev * (m_res * pressure / q) + vec3<f32>(tr / 3.0);
+                    changed = true;
+                }
             }
         } else {
             let p0 = consolidation((*p).alpha, m) * (1.0 - (*p).damage);

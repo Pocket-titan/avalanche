@@ -117,7 +117,7 @@ impl From<&Terrain3> for GpuTerrain3 {
     }
 }
 
-/// Must match `SimParams3` in mpm3d.wgsl (96 bytes).
+/// Must match `SimParams3` in mpm3d.wgsl (112 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SimParams3 {
@@ -131,6 +131,9 @@ struct SimParams3 {
     friction: f32,
     damping: f32,
     plastic: u32,
+    debris_m_dyn: f32,
+    debris_rate: f32,
+    _pad: [f32; 2],
     terrain: GpuTerrain3,
 }
 
@@ -220,7 +223,7 @@ const _: () = assert!(size_of::<GpuParticle3>() == 112);
 const _: () = assert!(size_of::<SpawnParams>() == 64);
 const _: () = assert!(size_of::<GpuMaterial3>() == 48);
 const _: () = assert!(size_of::<GpuTerrain3>() == 48);
-const _: () = assert!(size_of::<SimParams3>() == 96);
+const _: () = assert!(size_of::<SimParams3>() == 112);
 const _: () = assert!(size_of::<CutSegment3>() == 48);
 const _: () = assert!(size_of::<CutParams3>() == 64);
 
@@ -332,6 +335,10 @@ impl Solver3 {
             friction: scene.config.ground_friction,
             damping: 1.0,
             plastic: 1,
+            // Same Drucker–Prager slope convention as SnowMaterial::residual_m3.
+            debris_m_dyn: 3f32.sqrt() * scene.config.debris_friction_dyn_deg.to_radians().sin(),
+            debris_rate: scene.config.debris_weakening_rate,
+            _pad: [0.0; 2],
             terrain: (&scene.terrain).into(),
         };
         let params_buffer = init("sim params3", bytemuck::bytes_of(&params), U::UNIFORM | U::COPY_DST);

@@ -851,6 +851,7 @@ fn bench3() {
 /// - `profile.csv`: final deposit thickness of released snow along x (width-averaged)
 /// - `bed.asc`: the surface the slab slides on (ground + snow that didn't move), ESRI ASCII grid
 /// - `release.txt`: release rectangle, slope-normal thickness, density, mass
+///
 /// The domain is lengthened (`length` m, default 60) so the flow stops before the end wall.
 fn runout3(length: f32, seconds: f32, out_dir: &str) {
     use sim_core::CutSegment3;

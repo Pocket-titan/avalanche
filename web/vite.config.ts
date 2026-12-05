@@ -50,4 +50,6 @@ export default defineConfig({
     watch: { ignored: ["**/target/**"] },
   },
   build: { target: "es2022" },
+  // `npm run build && npx vite preview` behind a quick tunnel (phone testing).
+  preview: { allowedHosts: [".trycloudflare.com"] },
 });

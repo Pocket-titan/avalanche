@@ -114,6 +114,22 @@ sim.stats();                     // fps, particle count, substeps, released mass
   Field PSTs typically give 0.2–0.6 m; the default sits in the right order of magnitude.
   Not yet compared quantitatively (p0 is not directly the field shear strength).
 - Crack propagation speed in the right range (tens of m/s).
+  Status (3D, `sim-native --crack3 <weak_p0_kPa> [cut_m]`; default snowpack, 42°, 2 m full-width
+  weak-layer saw; front = 1st/99th percentile of weak-layer particles with D ≥ 0.5):
+
+  | weak p0 | behaviour |
+  |---|---|
+  | 9 kPa | whole weak layer fails within 50 ms (faster than the 10 ms sampling resolves) |
+  | 11 kPa | downslope ≈ 13 m/s |
+  | 13 kPa | upslope ≈ 18 m/s, downslope ≈ 12 m/s (then stops at the box's top wall) |
+  | 15 kPa (default) | near-critical: ~150 ms delay, then downslope creep ≈ 4 m/s; slab releases |
+
+  Relative to the material, this is the right physics: well-driven cracks run at 0.7–1.0× the
+  slab's shear-wave speed (c_s ≈ 17 m/s for E = 0.2 MPa, ν 0.3, ρ 250), as Gaume et al. (2018)
+  found. In absolute terms they are ~3× slower than field/lab values (20–50 m/s), because the
+  stiffness is scaled down ~10× for the time step (wave speed ∝ √E). Realistic stiffness would
+  need ~2.5× more substeps (dt 2.45 → ~1 ms) and a full re-calibration: a possible
+  "accuracy mode" for fast GPUs, not the default.
 - Later: compare runout against **AvaFrame** (open-source depth-averaged model) on the same terrain.
 - GPU solver matches the `sim-ref` CPU solver within tolerance on small scenes (automated test).
 

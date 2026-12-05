@@ -495,6 +495,96 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     }
 }
 
+/// Crack propagation speed (3D): saw a full-width band of the weak layer, then track how far
+/// the failed zone (weak-layer particles with damage ≥ 0.5) extends up- and downslope over time.
+fn crack3(weak_p0_kpa: f32, cut_len: f32) {
+    use sim_core::CutSegment3;
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = Scene3Config::default();
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
+    let weak_mask = config.layers.weak_mask();
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let (dt, terrain) = (solver.scene.dt, solver.scene.terrain.clone());
+    let mut t = 0.0;
+    let run = |solver: &mut Solver3, t: &mut f32, n: u32| {
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(50);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    run(&mut solver, &mut t, (config.settle_time / dt).ceil() as u32);
+    let x0 = 0.4 * terrain.x_toe;
+    let d = config.domain[2];
+    let g = |z: f32| [x0, terrain.height(x0, z), z];
+    let seg = CutSegment3::new(g(0.0), g(d), 0.5 * cut_len, f32::INFINITY, weak_mask);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_cut(&ctx.queue, &mut enc, &[seg]);
+    ctx.queue.submit(Some(enc.finish()));
+    // Distance along the slope surface (the fall line is +x).
+    let along = |x: f32| -> f32 {
+        let (mut s, steps) = (0.0, 200);
+        let (a, b) = (x0.min(x), x0.max(x));
+        let h = (b - a) / steps as f32;
+        for i in 0..steps {
+            let (xa, xb) = (a + i as f32 * h, a + (i + 1) as f32 * h);
+            s += ((xb - xa).powi(2) + (terrain.height(xb, 0.5 * d) - terrain.height(xa, 0.5 * d)).powi(2)).sqrt();
+        }
+        s * (x - x0).signum()
+    };
+    println!("weak p0 {weak_p0_kpa} kPa, cut {cut_len} m at x = {x0:.1} m (toe {:.1} m)", terrain.x_toe);
+    println!("{:>8} {:>10} {:>10} {:>10}", "t (ms)", "up (m)", "down (m)", "failed %");
+    let weak: Vec<u32> = (0..config.layers.len() as u32).filter(|i| weak_mask & (1 << i) != 0).collect();
+    let mut rows = Vec::new();
+    let every = (0.01 / dt).round().max(1.0) as u32; // ~10 ms
+    for k in 0..=150 {
+        let parts = solver.read_particles(&ctx.device, &ctx.queue);
+        // Front = furthest failed particle, ignoring isolated ones: take the 1st/99th percentile.
+        let mut xs: Vec<f32> = parts
+            .iter()
+            .filter(|p| weak.contains(&p.material) && p.damage >= 0.5 && (p.x[0] - x0).abs() > 0.5 * cut_len)
+            .map(|p| p.x[0])
+            .collect();
+        let total = parts.iter().filter(|p| weak.contains(&p.material)).count().max(1);
+        xs.sort_by(|a, b| a.total_cmp(b));
+        let (up, down) = if xs.len() > 20 {
+            (along(xs[xs.len() / 100]).min(0.0), along(xs[xs.len() * 99 / 100]).max(0.0))
+        } else {
+            (0.0, 0.0)
+        };
+        let ms = k as f32 * every as f32 * dt * 1e3;
+        if k % 5 == 0 {
+            println!("{ms:>8.0} {:>10.2} {:>10.2} {:>9.1}%", -up, down, 100.0 * xs.len() as f32 / total as f32);
+        }
+        rows.push((ms, -up, down));
+        run(&mut solver, &mut t, every);
+    }
+    // Speed from a linear fit while the front is between 1 m and 8 m from the cut.
+    for (name, col) in [("upslope", 1), ("downslope", 2)] {
+        let pts: Vec<(f32, f32)> = rows
+            .iter()
+            .map(|r| (r.0 * 1e-3, if col == 1 { r.1 } else { r.2 }))
+            .filter(|p| p.1 > 1.0 && p.1 < 8.0)
+            .collect();
+        if pts.len() < 3 {
+            println!("{name}: front didn't travel 1–8 m");
+            continue;
+        }
+        let n = pts.len() as f32;
+        let (mt, mx) = (pts.iter().map(|p| p.0).sum::<f32>() / n, pts.iter().map(|p| p.1).sum::<f32>() / n);
+        let cov: f32 = pts.iter().map(|p| (p.0 - mt) * (p.1 - mx)).sum();
+        let var: f32 = pts.iter().map(|p| (p.0 - mt).powi(2)).sum();
+        println!("{name}: crack speed ≈ {:.1} m/s ({} samples)", cov / var, pts.len());
+    }
+}
+
 /// Headless 3D benchmark of a running avalanche: settle, saw the weak layer across the slope,
 /// let it flow, then time substeps at several moments (particle order degrades as snow moves).
 fn bench3_flow() {
@@ -714,6 +804,10 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--bench-render") {
         return bench_render(args.get(i + 1).is_some_and(|a| a == "flow"));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--crack3") {
+        let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
+        return crack3(num(1, 15.0), num(2, 2.0));
     }
     if args.iter().any(|a| a == "--bench3-flow") {
         return bench3_flow();

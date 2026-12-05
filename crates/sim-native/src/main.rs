@@ -719,7 +719,8 @@ fn bench_render(flow: bool) {
     let camera = Camera3::fit(config.domain);
     let mut timer = GpuTimer::new(&ctx.device, &ctx.queue, 12);
     println!("{} particles, {}", solver.num_particles, if flow { "mid-avalanche" } else { "settled" });
-    for size in [[1280u32, 800u32], [1920, 1200], [2880, 1800]] {
+    // 585x1266: a phone in portrait (390x844 CSS px at the 1.5x render-scale cap).
+    for size in [[585u32, 1266u32], [1280, 800], [1920, 1200], [2880, 1800]] {
         let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("bench target"),
             size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -757,9 +758,14 @@ fn bench_render(flow: bool) {
             }
         }
         println!("{:>4}x{:<4} wall {:.2} ms/frame", size[0], size[1], wall / frames as f64);
-        // BENCH_IMAGE=path.ppm saves the 1920x1200 frame for visual comparisons.
-        if let (Ok(path), [1920, 1200]) = (std::env::var("BENCH_IMAGE"), size) {
-            save_ppm(&ctx, &target, size, &path);
+        // BENCH_IMAGE=path.ppm saves the 1920x1200 frame for visual comparisons (and the phone
+        // frame as path-phone.ppm).
+        if let Ok(path) = std::env::var("BENCH_IMAGE") {
+            match size {
+                [1920, 1200] => save_ppm(&ctx, &target, size, &path),
+                [585, 1266] => save_ppm(&ctx, &target, size, &path.replace(".ppm", "-phone.ppm")),
+                _ => {}
+            }
         }
         let total: f32 = sums.iter().map(|s| s.1).sum::<f32>() / frames as f32;
         let parts: Vec<String> = sums.iter().map(|(l, ms)| format!("{l} {:.2}", ms / frames as f32)).collect();

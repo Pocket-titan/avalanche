@@ -365,6 +365,12 @@ impl Simulator {
         self.inner.gpu_breakdown()
     }
 
+    /// Behave as on a GPU without timestamp queries (most phones), for testing.
+    #[wasm_bindgen(js_name = disableGpuTimer)]
+    pub fn disable_gpu_timer(&mut self) {
+        self.inner.disable_gpu_timer();
+    }
+
     #[wasm_bindgen(js_name = adapterName)]
     pub fn adapter_name(&self) -> String {
         let info = self.inner.adapter_info();

@@ -23,6 +23,11 @@ pub use solver::{CutSegment, GpuParticle, GpuStats, MOVING_SPEED, Solver, initia
 pub use solver3::{CutSegment3, GpuParticle3, Impulse, Solver3, initial_particles3};
 pub use timer::GpuTimer;
 
+/// Without GPU timestamps, substeps grow while frames are faster than this (ms, ~50 fps)…
+const BLIND_FAST_MS: f32 = 20.0;
+/// …and shrink while slower than this (~36 fps).
+const BLIND_SLOW_MS: f32 = 28.0;
+
 use render::Renderer;
 pub use render3::Renderer3;
 
@@ -280,8 +285,12 @@ pub struct Simulator {
     /// GPU time budget per frame (ms). Substeps are capped to fit it, so a heavy scene runs
     /// in slow motion instead of falling into a spiral of ever-longer frames.
     pub gpu_budget_ms: f32,
-    /// Smoothed GPU cost of one substep (ms), from timestamps or frame times.
+    /// Smoothed GPU cost of one substep (ms), from GPU timestamps.
     ms_per_substep: f32,
+    /// Substep cap when the GPU has no timestamp queries (most phones): steered by frame time.
+    blind_cap: f32,
+    /// Smoothed real frame time (ms), for `blind_cap`.
+    frame_ms: f32,
     /// Simulated seconds per real second.
     pub time_scale: f32,
     accumulator: f32,
@@ -341,6 +350,8 @@ impl Simulator {
             max_substeps: 160,
             gpu_budget_ms: 14.0,
             ms_per_substep: 0.0,
+            blind_cap: 4.0,
+            frame_ms: 0.0,
             time_scale: 1.0,
             accumulator: 0.0,
             sim_time: 0.0,
@@ -409,6 +420,8 @@ impl Simulator {
         self.settled = false;
         self.pointer = None;
         self.ms_per_substep = 0.0;
+        self.blind_cap = 4.0;
+        self.frame_ms = 0.0;
         self.skier = None;
         self.pending_explosions.clear();
         self.pending_cornices.clear();
@@ -700,6 +713,11 @@ impl Simulator {
         self.paused
     }
 
+    /// Drop the GPU timer, as on devices without timestamp queries (for testing that path).
+    pub fn disable_gpu_timer(&mut self) {
+        self.timer = None;
+    }
+
     pub fn set_color_mode(&mut self, mode: ColorMode) {
         self.redraw();
         self.color_mode = mode;
@@ -722,15 +740,30 @@ impl Simulator {
         if self.last_substeps == 0 {
             return;
         }
-        // Prefer the simulation pass's GPU time; otherwise use the real frame time, which
-        // bounds the GPU time from above when GPU-bound.
-        let gpu = self.timer.as_ref().and_then(|t| t.pass_ms("sim"));
-        let sample = gpu.unwrap_or(dt * 1e3) / self.last_substeps as f32;
-        self.ms_per_substep =
-            if self.ms_per_substep == 0.0 { sample } else { 0.9 * self.ms_per_substep + 0.1 * sample };
+        if let Some(gpu) = self.timer.as_ref().and_then(|t| t.pass_ms("sim")) {
+            let sample = gpu / self.last_substeps as f32;
+            self.ms_per_substep =
+                if self.ms_per_substep == 0.0 { sample } else { 0.9 * self.ms_per_substep + 0.1 * sample };
+            return;
+        }
+        // No GPU timestamps: the frame time can't be split into simulation and rendering, and
+        // at vsync it doesn't even grow with the work done, so dividing it by the substep count
+        // shrinks the cap every frame down to 1 (slow motion). Steer the cap by frame time
+        // instead: grow it while frames stay fast, back off when they get slow.
+        let ms = (dt * 1e3).min(100.0);
+        self.frame_ms = if self.frame_ms == 0.0 { ms } else { 0.85 * self.frame_ms + 0.15 * ms };
+        if self.frame_ms > BLIND_SLOW_MS {
+            self.blind_cap *= 0.93;
+        } else if self.frame_ms < BLIND_FAST_MS && self.throttled {
+            self.blind_cap += 0.25;
+        }
+        self.blind_cap = self.blind_cap.clamp(1.0, self.max_substeps as f32);
     }
 
     fn substep_cap(&self) -> u32 {
+        if self.timer.is_none() {
+            return self.blind_cap as u32;
+        }
         if self.ms_per_substep <= 0.0 {
             return 4; // be cautious until the first measurement arrives
         }

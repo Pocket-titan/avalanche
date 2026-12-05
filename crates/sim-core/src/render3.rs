@@ -184,12 +184,16 @@ const _: () = assert!(size_of::<ViewUniforms3>() == 256);
 const SHADOW_SIZE: u32 = 2048;
 /// Words before the lists in the visible-particle buffer: two DrawIndirectArgs.
 const VISIBLE_HEADER: u32 = 8;
-/// Resolution of the snow-surface textures relative to the screen. The smoothed surface has no
-/// fine detail, so half resolution looks the same at a quarter of the cost.
-pub const SNOW_SCALE: f32 = 0.5;
+/// Pixel count the snow-surface textures aim for. On a large canvas half resolution looks the same
+/// as full at a quarter of the cost (the smoothed surface has no fine detail), but on a small one
+/// (phones) half resolution leaves too few pixels per particle and the snow turns into a soft blob.
+const SNOW_PIXELS: f32 = 600_000.0;
 
+/// Size of the snow-surface textures: between half and full canvas resolution.
 fn snow_size(size: [u32; 2]) -> [u32; 2] {
-    size.map(|s| ((s as f32 * SNOW_SCALE).ceil() as u32).max(1))
+    let pixels = (size[0].max(1) * size[1].max(1)) as f32;
+    let scale = (SNOW_PIXELS / pixels).sqrt().clamp(0.5, 1.0);
+    size.map(|s| ((s as f32 * scale).ceil() as u32).max(1))
 }
 /// Every n-th particle emits powder; must match POWDER_STRIDE in render3d.wgsl.
 const POWDER_STRIDE: u32 = 8;

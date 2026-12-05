@@ -78,6 +78,8 @@ async function main() {
     return;
   }
   $("adapter").textContent = sim.adapterName();
+  // ?notimer: run as on GPUs without timestamp queries (most phones).
+  if (new URLSearchParams(location.search).has("notimer")) sim.disableGpuTimer();
   // Dev builds: expose the simulator for debugging from the console.
   if (import.meta.env.DEV) (window as unknown as { sim: Simulator }).sim = sim;
 
@@ -266,7 +268,11 @@ async function main() {
   const quality = $<HTMLSelectElement>("quality");
   const fillQuality = (dim: number) => {
     quality.replaceChildren(
-      ...QUALITY[dim].map(([label, dx, selected]) => new Option(label, String(dx), selected, selected)),
+      ...QUALITY[dim].map(([label, dx, selected], i) => {
+        // Phones: Low by default; their GPUs can't run Medium anywhere near real time.
+        const pick = coarse && dim === 3 ? i === 0 : selected;
+        return new Option(label, String(dx), pick, pick);
+      }),
     );
   };
   quality.addEventListener("change", () => sim.setCellSize(Number(quality.value)));
@@ -311,6 +317,7 @@ async function main() {
     setSlider("slope", DEFAULTS[dim].slope);
     layers.loadScenario(0);
     fillQuality(dim);
+    if (coarse && dim === 3) sim.setCellSize(Number(quality.value));
     for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
       $(id).hidden = dim !== 3;
     if (dim !== 3) setTool(0);

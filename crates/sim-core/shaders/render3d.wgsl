@@ -323,10 +323,11 @@ fn under_snow(pos: vec2<f32>) -> bool {
 
 @fragment
 fn terrain_fs(in: SurfOut) -> @location(0) vec4<f32> {
+    // Derivatives first: they need uniform control flow (Chrome/Tint enforces this).
+    let footprint = length(fwidth(in.world));
     if under_snow(in.pos.xy) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let footprint = length(fwidth(in.world));
     let albedo = soil_albedo(in.world, 0.0, footprint);
     return vec4<f32>(shade_ground(albedo, normalize(in.normal), in.world), 1.0);
 }
@@ -366,10 +367,11 @@ fn wall_vs(@builtin(vertex_index) vi: u32) -> SurfOut {
 
 @fragment
 fn wall_fs(in: SurfOut) -> @location(0) vec4<f32> {
+    // Derivatives first: they need uniform control flow (Chrome/Tint enforces this).
+    let footprint = length(fwidth(in.world));
     if under_snow(in.pos.xy) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let footprint = length(fwidth(in.world));
     let depth = t3_height(view.terrain, in.world.x, in.world.z) - in.world.y;
     let albedo = soil_albedo(in.world, depth, footprint);
     return vec4<f32>(shade_ground(albedo, in.normal, in.world), 1.0);

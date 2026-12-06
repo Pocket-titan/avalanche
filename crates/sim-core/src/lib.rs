@@ -83,7 +83,7 @@ pub enum Tool {
     /// Drag to saw (2D and 3D).
     #[default]
     Saw,
-    /// Drag a track; a skier then follows it, loading the snowpack (3D).
+    /// Draw a route; a skier then skis it, carving a track and loading the snowpack (3D).
     Skier,
     /// Click to set off a charge (3D).
     Explosive,
@@ -99,6 +99,9 @@ const SKIER_SPEED: f32 = 6.0; // m/s
 const SKIER_RADIUS: f32 = 0.7; // m
 const SKIER_DEPTH: f32 = 0.3; // load centre below the snow surface (m)
 const SKIER_ACCEL: f32 = 30.0; // m/s² on the snow in the footprint (≈ 800 N over ~25 kg)
+/// The track the skis carve into the surface as the skier passes: half-width and depth (m).
+const SKIER_TRACK_RADIUS: f32 = 0.3;
+const SKIER_TRACK_DEPTH: f32 = 0.2;
 
 struct Skier {
     path: Vec<[f32; 3]>,
@@ -123,6 +126,23 @@ impl Skier {
             left -= l;
         }
         None
+    }
+
+    /// The part of the track still ahead of the skier (the whole track while it's being drawn).
+    fn remaining(&self) -> Vec<[f32; 3]> {
+        if self.recording {
+            return self.path.clone();
+        }
+        let Some(here) = self.position() else { return Vec::new() };
+        let mut left = self.s;
+        let mut out = vec![here];
+        for w in self.path.windows(2) {
+            left -= dist(w[0], w[1]);
+            if left < 0.0 {
+                out.push(w[1]);
+            }
+        }
+        out
     }
 }
 
@@ -637,12 +657,21 @@ impl Simulator {
         }
     }
 
-    /// Screen position of the skier (device pixels), if one is on the slope.
+    /// Screen position of the skier (device pixels), if one is on the slope. While the route is
+    /// being drawn the skier waits at its start.
     pub fn skier_screen(&self) -> Option<[f32; 2]> {
         let World::Three { camera, .. } = &self.world else { return None };
         let sk = self.skier.as_ref()?;
-        let p = if sk.recording { *sk.path.last()? } else { sk.position()? };
+        let p = if sk.recording { *sk.path.first()? } else { sk.position()? };
         Some(camera.project(p, self.presenter.config.width, self.presenter.config.height))
+    }
+
+    /// The skier's route still ahead (device pixels), drawn as a dashed line.
+    pub fn skier_route_screen(&self) -> Vec<[f32; 2]> {
+        let World::Three { camera, .. } = &self.world else { return Vec::new() };
+        let Some(sk) = &self.skier else { return Vec::new() };
+        let (w, h) = (self.presenter.config.width, self.presenter.config.height);
+        sk.remaining().into_iter().map(|p| camera.project(p, w, h)).collect()
     }
 
     /// Rotate the 3D camera (radians). No-op in 2D.
@@ -939,10 +968,12 @@ impl Simulator {
         }
         let frame_dt = substeps as f32 * solver.scene.dt;
         let terrain = solver.scene.terrain.clone();
+        let mut track = None;
         if let Some(sk) = &mut self.skier
             && !sk.recording
             && frame_dt > 0.0
         {
+            let from = sk.position();
             sk.s += SKIER_SPEED * frame_dt;
             match sk.position() {
                 Some(p) => {
@@ -950,9 +981,22 @@ impl Simulator {
                     let c = [0, 1, 2].map(|k| p[k] - n[k] * SKIER_DEPTH);
                     let load = Impulse::load(c, SKIER_RADIUS, [0.0, -1.0, 0.0], SKIER_ACCEL * frame_dt);
                     solver.record_impulse(queue, encoder, load);
+                    track = from.map(|a| (a, p));
                 }
                 None => self.skier = None, // reached the end of the track
             }
+        }
+        // The skis carve a shallow track behind the skier (applied with the next frame's cuts).
+        if let (Some((a, b)), World::Three { solver, pending, .. }) = (track, &mut self.world)
+            && pending.len() < solver::MAX_SEGMENTS
+        {
+            let t = &solver.scene.terrain;
+            let ground = |p: [f32; 3]| {
+                let (d, n) = (t.sdf(p), t.normal(p[0], p[2]));
+                [p[0] - d * n[0], p[1] - d * n[1], p[2] - d * n[2]]
+            };
+            let mask = self.config3.layers.all_mask();
+            pending.push(CutSegment3::new(ground(a), ground(b), SKIER_TRACK_RADIUS, SKIER_TRACK_DEPTH, mask));
         }
     }
 

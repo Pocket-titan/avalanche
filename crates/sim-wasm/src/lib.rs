@@ -273,6 +273,12 @@ impl Simulator {
         };
     }
 
+    /// The skier's route still ahead, in device pixels: [x0, y0, x1, y1, …] (empty if none).
+    #[wasm_bindgen(js_name = skierRouteScreen)]
+    pub fn skier_route_screen(&self) -> Vec<f32> {
+        self.inner.skier_route_screen().into_iter().flatten().collect()
+    }
+
     /// Skier position on screen (device pixels) as [x, y], or empty if there is no skier.
     #[wasm_bindgen(js_name = skierScreen)]
     pub fn skier_screen(&self) -> Vec<f32> {

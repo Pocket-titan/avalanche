@@ -413,6 +413,10 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       diorama (1:8–1:27; slope angles preserved). Sampled heightmap shared by solver, saw and
       renderer (`heightmap` storage buffer, binding 15); GPU matches the CPU reference on it.
 - [x] More triggers: skier (moving load) and explosive.
+  - The skier tool draws a *route* first: dashed overlay, skier waiting at its start. On release
+    the skier skis it, loading the snowpack and carving a 0.6 m wide, 0.2 m deep track behind
+    it. The route ahead stays dashed. Previously the skier icon rode under the finger while
+    drawing, so the drawn line read as "already cut" before the skier set off.
 - [x] Runout validation against AvaFrame (`tools/avaframe`, `sim-native --runout3`). Default
       snowpack on a 60 m long box (42° slope to a flat at x = 19.6 m). The weak layer under the
       whole slope is removed at t = 0 (an instantaneous release, as in a depth-averaged model):

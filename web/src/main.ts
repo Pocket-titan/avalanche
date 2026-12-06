@@ -427,7 +427,7 @@ async function main() {
   let tool = 0;
   const TOOL_HINTS = [
     "",
-    "Drag a track across the slope; a skier follows it at 6 m/s and loads the snowpack.",
+    "Draw a route on the slope; when you let go, a skier skis it at 6 m/s, carving a track and loading the snowpack.",
     "Click on the snow to set off a charge.",
     "Click on the snow to drop a cornice block (~1 t, 3 m wide) onto it from 1.5 m up.",
   ];
@@ -442,6 +442,8 @@ async function main() {
   };
   for (const b of toolButtons) b.addEventListener("click", () => setTool(Number(b.dataset.tool)));
   const skierEl = $("skier");
+  const routeEl = document.querySelector<SVGPolylineElement>("#skier-route polyline")!;
+  let routeKey = "";
 
   // View rotation and sun.
   $("rot-left").addEventListener("click", () => sim.rotateView(-1));
@@ -488,6 +490,15 @@ async function main() {
     if (sk.length) {
       skierEl.style.left = `${sk[0] / dpr()}px`;
       skierEl.style.top = `${sk[1] / dpr()}px`;
+    }
+    // Planned route still ahead of the skier (the skis carve the part behind into the snow).
+    const route = sim.skierRouteScreen();
+    let points = "";
+    for (let i = 0; i + 1 < route.length; i += 2)
+      points += `${(route[i] / dpr()).toFixed(1)},${(route[i + 1] / dpr()).toFixed(1)} `;
+    if (points !== routeKey) {
+      routeKey = points;
+      routeEl.setAttribute("points", points);
     }
     // Brush outline every frame (it grows while held).
     if (Math.abs(s.brushPx - brushPx) > 0.5) {

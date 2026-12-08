@@ -166,6 +166,28 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return sum / 12.0;
 }
 
+/// Snow the sunlight has crossed to reach `p` (m): the distance from the first sun-facing
+/// surface in the shadow map to `p`, averaged over 4 taps. ~0 on lit snow; large behind terrain.
+fn sun_thickness(p: vec3<f32>) -> f32 {
+    let c = to_light_clip(p);
+    let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return 0.0;
+    }
+    let size = vec2<f32>(textureDimensions(shadow_map));
+    var sum = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let t = vec2<i32>(clamp((uv + POISSON[i * 3] * 2.0 / size) * size, vec2<f32>(0.0), size - 1.0));
+        sum += max(c.z - textureLoad(shadow_map, t, 0), 0.0);
+    }
+    // Light-space depth spans 2·light_r metres over [0, 1].
+    return 0.25 * sum / length(view.light_depth_s);
+}
+
+/// Light diffusing through snow: how far it gets before being scattered out or absorbed (m).
+/// Ice absorbs red most, so light that has travelled through snow comes out blue.
+const SNOW_MFP = vec3<f32>(0.05, 0.085, 0.15);
+
 const POISSON = array<vec2<f32>, 12>(
     vec2<f32>(-0.326, -0.406), vec2<f32>(-0.840, -0.074), vec2<f32>(-0.696, 0.457),
     vec2<f32>(-0.203, 0.621), vec2<f32>(0.962, -0.195), vec2<f32>(0.473, -0.480),
@@ -658,15 +680,19 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
 
     let vis = sun_visibility(p, n);
     let ndl = dot(n, view.light);
-    // Wrap lighting approximates light scattering through the snow.
-    let wrap = 0.45;
-    let diffuse = max((ndl + wrap) / (1.0 + wrap), 0.0) * vis;
+    // Wrap lighting approximates light scattering just under the surface. Blue light diffuses
+    // further than red, so it wraps further round into the terminator: soft, blue-edged shading.
+    let wrap = vec3<f32>(0.35, 0.45, 0.6);
+    let diffuse = max((vec3<f32>(ndl) + wrap) / (1.0 + wrap), vec3<f32>(0.0)) * vis;
+    // Sunlight shining through thin snow (block edges, crack lips, chunks): it comes out of the
+    // shadowed side blue-tinted, fading with the thickness crossed.
+    let through = SUN * 0.7 * exp(-sun_thickness(p) / SNOW_MFP) * (1.0 - vis);
     // Shadowed snow is lit by the blue sky and glows slightly blue from scattering.
     let sky = SKY * (0.55 + 0.45 * n.y);
     let scatter = vec3<f32>(0.70, 0.82, 1.0) * 0.18 * (1.0 - vis * max(ndl, 0.0));
     // Soft, sky-dominated light; AO darkens the sky term fully and the sun a little, which is
     // what gives cracks, block gaps and the crown their depth.
-    var c = albedo * (SUN * 1.15 * diffuse * mix(0.6, 1.0, ao) + sky * 0.85 * ao + scatter * ao);
+    var c = albedo * (SUN * 1.15 * diffuse * mix(0.6, 1.0, ao) + sky * 0.85 * ao + scatter * ao + through);
 
     // Broad soft highlight + sparse sparkle glints (ice crystals catching the sun).
     let h = normalize(view.light + view.eye);

@@ -723,7 +723,8 @@ fn bench_render(flow: bool) {
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         solver.record_cut(&ctx.queue, &mut enc, &[seg]);
         ctx.queue.submit(Some(enc.finish()));
-        run(&mut solver, 7.0);
+        // BENCH_T=<s>: time after the cut (default 7 s, mid-avalanche).
+        run(&mut solver, std::env::var("BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(7.0));
     }
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer3::new(&ctx.device, format, &solver);
@@ -781,6 +782,37 @@ fn bench_render(flow: bool) {
         let total: f32 = sums.iter().map(|s| s.1).sum::<f32>() / frames as f32;
         let parts: Vec<String> = sums.iter().map(|(l, ms)| format!("{l} {:.2}", ms / frames as f32)).collect();
         println!("{:>4}x{:<4} total {total:.2} ms: {}", size[0], size[1], parts.join(" · "));
+    }
+    // Close-up of the release zone (crown and flanks), for judging shading detail.
+    if let Ok(path) = std::env::var("BENCH_IMAGE") {
+        let size = [1920u32, 1200u32];
+        let terrain = solver.scene.terrain.clone();
+        let x = 0.85 * terrain.x_toe;
+        let z = 0.5 * config.domain[2];
+        let close = Camera3 { half_height: 4.0, target: [x, terrain.height(x, z) + 0.5, z], ..camera };
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("close target"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        // Default sun, then low and behind the slope (backlit: shows light through thin snow).
+        for (suffix, az, el) in [("-close.ppm", renderer.sun_azimuth, renderer.sun_elevation), ("-back.ppm", 200.0, 20.0)] {
+            (renderer.sun_azimuth, renderer.sun_elevation) = (az, el);
+            for _ in 0..10 {
+                let mut enc = ctx.device.create_command_encoder(&Default::default());
+                renderer.prepare(&ctx.queue, size, &close, &solver, 1.0 / 60.0, flow);
+                renderer.draw(&ctx.device, &mut enc, &view, size, &solver, None);
+                ctx.queue.submit(Some(enc.finish()));
+                ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            }
+            save_ppm(&ctx, &target, size, &path.replace(".ppm", suffix));
+        }
     }
 }
 

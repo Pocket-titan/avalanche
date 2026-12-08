@@ -250,7 +250,12 @@ struct Targets {
     history: [wgpu::TextureView; 2],
     /// TAA bind groups: [i] reads history[i] (and writes history[1 - i]).
     group_taa: [wgpu::BindGroup; 2],
+    /// Spray volume (premultiplied) at snow-texture resolution, blended in by the TAA pass.
+    spray: wgpu::TextureView,
 }
+
+/// Spray volume texture format: premultiplied linear colour + coverage.
+const SPRAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub struct Renderer3 {
     uniforms: wgpu::Buffer,
@@ -265,6 +270,9 @@ pub struct Renderer3 {
     cull_group: wgpu::BindGroup,
     cull_group0: wgpu::BindGroup,
     visible: wgpu::Buffer,
+    spray: wgpu::Buffer,
+    spray_bounds: wgpu::Buffer,
+    volume: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     terrain: wgpu::RenderPipeline,
     walls: wgpu::RenderPipeline,
@@ -386,6 +394,8 @@ impl Renderer3 {
                 buffer_entry(2, ro),
                 buffer_entry(3, ro),
                 buffer_entry(4, ro),
+                buffer_entry(5, ro),
+                buffer_entry(6, ro),
                 buffer_entry(15, ro),
             ],
         });
@@ -399,6 +409,23 @@ impl Renderer3 {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Spray density grid (one u32 per sim grid cell) and its bounds; see render3d.wgsl.
+        // Cells, then one flag per 4×4×4-cell block (empty-space skipping).
+        let cells: u64 = solver.scene.grid.iter().map(|&g| g as u64).product::<u64>()
+            + solver.scene.grid.iter().map(|&g| g.div_ceil(4) as u64).product::<u64>();
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let spray = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("spray density"),
+            size: cells.max(1) * 4,
+            usage: storage,
+            mapped_at_creation: false,
+        });
+        let spray_bounds = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("spray bounds"),
+            size: 32,
+            usage: storage,
+            mapped_at_creation: false,
+        });
         let group0 = crate::solver::bind_at(
             device,
             &layout0,
@@ -408,17 +435,21 @@ impl Renderer3 {
                 (2, &solver.materials),
                 (3, &solver.occupancy),
                 (4, &visible),
+                (5, &spray),
+                (6, &spray_bounds),
                 (15, &solver.heightmap),
             ],
         );
+        let rw = |b| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ..buffer_entry(b, wgpu::BufferBindingType::Storage { read_only: false })
+        };
         let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("render3 cull"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ..buffer_entry(5, wgpu::BufferBindingType::Storage { read_only: false })
-            }],
+            entries: &[rw(5), rw(6), rw(7)],
         });
-        let cull_group = crate::solver::bind_at(device, &cull_layout, &[(5, &visible)]);
+        let cull_group =
+            crate::solver::bind_at(device, &cull_layout, &[(5, &visible), (6, &spray), (7, &spray_bounds)]);
         // The cull pass writes `visible`, so its group 0 leaves out the read-only binding.
         let cull_layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("render3 cull view"),
@@ -523,6 +554,7 @@ impl Renderer3 {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(5, filterable),
             ],
         });
         let taa_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -583,6 +615,8 @@ impl Renderer3 {
             cull_group,
             cull_group0,
             visible,
+            spray,
+            spray_bounds,
             sky: build(
                 &layout_main,
                 PipelineSpec {
@@ -648,6 +682,16 @@ impl Renderer3 {
                     vs: "fullscreen_vs",
                     fs: Some("blur_v_fs"),
                     targets: &eye,
+                    depth: None,
+                },
+            ),
+            volume: build(
+                &layout_screen,
+                PipelineSpec {
+                    label: "volume",
+                    vs: "fullscreen_vs",
+                    fs: Some("volume_fs"),
+                    targets: &[Some(wgpu::ColorTargetState::from(SPRAY_FORMAT))],
                     depth: None,
                 },
             ),
@@ -727,6 +771,7 @@ impl Renderer3 {
             let group_blur_v = group([&eye_raw, &eye_tmp, &albedo, &eye_tmp]); // renders to smooth
             let group_composite = group([&eye_raw, &eye_smooth, &albedo, &eye_tmp]);
             let color = render_texture(device, "frame color", size, self.format);
+            let spray = render_texture(device, "spray volume", ss, SPRAY_FORMAT);
             let history = [0, 1].map(|_| render_texture(device, "taa history", size, self.format));
             let group_taa = [0, 1].map(|i| {
                 let tex = |b, v| wgpu::BindGroupEntry { binding: b, resource: wgpu::BindingResource::TextureView(v) };
@@ -739,6 +784,7 @@ impl Renderer3 {
                         tex(2, &depth),
                         tex(3, &eye_smooth),
                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.taa_sampler) },
+                        tex(5, &spray),
                     ],
                 })
             });
@@ -757,6 +803,7 @@ impl Renderer3 {
                 color,
                 history,
                 group_taa,
+                spray,
             });
         }
         self.targets.as_ref().unwrap()
@@ -791,6 +838,9 @@ impl Renderer3 {
     /// Upload per-frame uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, size: [u32; 2], cam: &Camera3, solver: &Solver3, dt: f32) {
         self.time += dt;
+        // Spray bounds start empty: count 0, min cell = max u32, max cell = 0 (filled by `cull`).
+        let m = u32::MAX;
+        queue.write_buffer(&self.spray_bounds, 0, bytemuck::cast_slice(&[0u32, m, m, m, 0, 0, 0, 0]));
         let scene = &solver.scene;
         let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
         let (right, up, eye) = cam.basis();
@@ -883,6 +933,7 @@ impl Renderer3 {
         solver.record_occupancy(encoder);
         if n > 0 {
             encoder.clear_buffer(&self.visible, 0, Some(VISIBLE_HEADER as u64 * 4));
+            encoder.clear_buffer(&self.spray, 0, None);
             let mut pass = encoder
                 .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull3"), timestamp_writes: None });
             pass.set_pipeline(&self.cull);
@@ -991,6 +1042,22 @@ impl Renderer3 {
             pass.set_bind_group(1, &self.group_shadow, &[]);
             pass.set_bind_group(2, &t.group_composite, &[]);
             pass.set_pipeline(&self.composite);
+            pass.draw(0..3, 0..1);
+        }
+        // 7b. Spray: flying loose snow as a translucent volume, at snow-texture resolution
+        //     (returns at once per pixel when there is none). The TAA pass blends it in.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("volume3"),
+                color_attachments: &[color(&t.spray, clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts!("spray"),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.group0, &[]);
+            pass.set_bind_group(1, &self.group_shadow, &[]);
+            pass.set_bind_group(2, &t.group_composite, &[]);
+            pass.set_pipeline(&self.volume);
             pass.draw(0..3, 0..1);
         }
         // 8. Temporal anti-aliasing: blend into the reprojected history, write screen + history.

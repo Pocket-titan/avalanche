@@ -74,6 +74,67 @@ fn buried(x: vec3<f32>, dir: vec3<f32>) -> bool {
 // snow list and the shadow list (arrayLength(particles) entries each).
 @group(0) @binding(4) var<storage, read> visible: array<u32>;
 @group(1) @binding(5) var<storage, read_write> visible_out: array<atomic<u32>>;
+// Spray: loose snow in flight, splatted into a density grid (fixed-point, SPRAY_FP per particle)
+// by `cull`, ray-marched by `volume_fs`. Bounds: [count, min cell xyz, max cell xyz, pad].
+@group(1) @binding(6) var<storage, read_write> spray_out: array<atomic<u32>>;
+@group(1) @binding(7) var<storage, read_write> spray_bounds_out: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read> spray: array<u32>;
+@group(0) @binding(6) var<storage, read> spray_bounds: array<u32>;
+const SPRAY_FP: f32 = 64.0;
+const SPRAY_SPEED: f32 = 2.0;   // m/s: only flying snow
+const SPRAY_SPARSE: u32 = 2u;   // particles in its cell and the cell below: isolated, not a flow
+const SPRAY_EXT: f32 = 4.0;     // extinction per particle per cell (1/m)
+
+/// Loose snow in flight: broken up, fast and isolated (not part of a dense flow or the
+/// snowpack). Drawn as a translucent volume instead of solid sprites.
+fn is_spray(p: Particle3) -> bool {
+    if p.damage < 1.0 || length(p.v) < SPRAY_SPEED {
+        return false;
+    }
+    let dx = bitcast<f32>(occupancy[3]);
+    return cell_count(p.x) <= SPRAY_SPARSE && cell_count(p.x - vec3<f32>(0.0, dx, 0.0)) <= SPRAY_SPARSE;
+}
+
+/// Index of the "any spray here" flag of the 4×4×4-cell block holding cell `c` (after the
+/// cells in the same buffer), or -1 outside the grid.
+fn spray_block(c: vec3<i32>) -> i32 {
+    let g = vec3<i32>(i32(occupancy[0]), i32(occupancy[1]), i32(occupancy[2]));
+    if any(c < vec3<i32>(0)) || any(c >= g) {
+        return -1;
+    }
+    let nb = (g + 3) / 4;
+    let b = c / 4;
+    return g.x * g.y * g.z + (b.z * nb.y + b.y) * nb.x + b.x;
+}
+
+fn spray_index(c: vec3<i32>) -> i32 {
+    let g = vec3<i32>(i32(occupancy[0]), i32(occupancy[1]), i32(occupancy[2]));
+    if any(c < vec3<i32>(0)) || any(c >= g) {
+        return -1;
+    }
+    return (c.z * g.y + c.y) * g.x + c.x;
+}
+
+/// Add a particle to the spray grid, trilinearly over the 8 cells around it.
+fn splat_spray(x: vec3<f32>) {
+    let g = x / bitcast<f32>(occupancy[3]) - 0.5;
+    let b = vec3<i32>(floor(g));
+    let f = g - floor(g);
+    for (var k = 0; k < 8; k++) {
+        let o = vec3<i32>(k & 1, (k >> 1) & 1, k >> 2);
+        let w = select(1.0 - f, f, vec3<bool>(o == vec3<i32>(1)));
+        let i = spray_index(b + o);
+        if i >= 0 {
+            atomicAdd(&spray_out[i], u32(w.x * w.y * w.z * SPRAY_FP + 0.5));
+            atomicMax(&spray_out[spray_block(b + o)], 1u);
+        }
+    }
+    atomicAdd(&spray_bounds_out[0], 1u);
+    for (var a = 0; a < 3; a++) {
+        atomicMin(&spray_bounds_out[1 + a], u32(max(b[a], 0)));
+        atomicMax(&spray_bounds_out[4 + a], u32(max(b[a] + 1, 0)));
+    }
+}
 const VISIBLE_HEADER: u32 = 8u;
 
 // Loose debris in flight is a thin, translucent spray in reality: it shouldn't cast hard
@@ -102,8 +163,12 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     if id.x < n {
         let p = particles[id.x];
         if p.material != DEAD {
-            eye = !buried(p.x, view.eye);
-            sun = casts_shadow(p);
+            if is_spray(p) {
+                splat_spray(p.x);
+            } else {
+                eye = !buried(p.x, view.eye);
+                sun = casts_shadow(p);
+            }
         }
     }
     // Reserve list space once per workgroup rather than per particle.
@@ -176,6 +241,16 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
         sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * POISSON[i] * texel, c.z - 0.0015);
     }
     return sum / 12.0;
+}
+
+/// Single-tap sun visibility (for the spray volume, where many samples per pixel are averaged).
+fn sun_visibility_1(p: vec3<f32>) -> f32 {
+    let c = to_light_clip(p + view.light * 0.08);
+    let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return 1.0;
+    }
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, c.z - 0.0015);
 }
 
 /// Snow the sunlight has crossed to reach `p` (m): the distance from the first sun-facing
@@ -770,6 +845,99 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(tonemap(c), smoothstep(0.0, 0.75, coverage));
 }
 
+// ---- spray volume -------------------------------------------------------------------------
+
+/// Spray density (particles per cell) at a world position, trilinear between cell centres.
+fn spray_density(x: vec3<f32>) -> f32 {
+    let g = x / bitcast<f32>(occupancy[3]) - 0.5;
+    let b = vec3<i32>(floor(g));
+    let f = g - floor(g);
+    var d = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let o = vec3<i32>(k & 1, (k >> 1) & 1, k >> 2);
+        let w = select(1.0 - f, f, vec3<bool>(o == vec3<i32>(1)));
+        let i = spray_index(b + o);
+        if i >= 0 {
+            d += w.x * w.y * w.z * f32(spray[i]);
+        }
+    }
+    return d / SPRAY_FP;
+}
+
+/// Ray-march the spray grid in front of the snow surface and terrain: soft, translucent wisps
+/// of flying snow, lit by the sun (with the shadow map) and the sky. Premultiplied output.
+@fragment
+fn volume_fs(in: FsOut) -> @location(0) vec4<f32> {
+    if spray_bounds[0] == 0u {
+        return vec4<f32>(0.0);
+    }
+    let dx = bitcast<f32>(occupancy[3]);
+    let lo = vec3<f32>(f32(spray_bounds[1]), f32(spray_bounds[2]), f32(spray_bounds[3])) * dx;
+    let hi = (vec3<f32>(f32(spray_bounds[4]), f32(spray_bounds[5]), f32(spray_bounds[6])) + 1.0) * dx;
+    // Orthographic ray through this pixel: points o + eye·e, e = eye depth (larger = nearer).
+    // Rendered at the snow-texture resolution (spray is soft); TAA blends it in at full size.
+    let hp = in.pos.xy;
+    let ndc = vec2<f32>(hp.x / view.res_x * 2.0 - 1.0, 1.0 - hp.y / view.res_y * 2.0);
+    let o = view.look_at + view.right * (ndc.x * view.half_w) + view.up * (ndc.y * view.half_h);
+    let inv = 1.0 / select(view.eye, vec3<f32>(1e-6), abs(view.eye) < vec3<f32>(1e-6));
+    let t0 = (lo - o) * inv;
+    let t1 = (hi - o) * inv;
+    let e_far = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+    let e_near = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+    if e_near <= e_far {
+        return vec4<f32>(0.0);
+    }
+    // Stop at the snow surface in front of the spray.
+    var e_end = e_far;
+    let es = smooth_depth(vec2<i32>(hp));
+    if is_snow(es) {
+        e_end = max(e_end, es);
+    }
+    if e_near <= e_end {
+        return vec4<f32>(0.0);
+    }
+    // One cell per step (jittered per pixel and frame; TAA smooths the banding).
+    let step = dx;
+    let n = min(i32(ceil((e_near - e_end) / step)), 64);
+    let jitter = hash31(vec3<f32>(in.pos.xy, f32(view.frame & 15u)));
+    var trans = 1.0;
+    var light = vec3<f32>(0.0);
+    var e = e_near - jitter * step;
+    for (var i = 0; i < n; i++) {
+        if e < e_end {
+            break;
+        }
+        let x = o + view.eye * e;
+        // Empty-space skipping: most of the box is air without spray; cross empty 4³ blocks in
+        // 3-cell strides.
+        let blk = spray_block(vec3<i32>(floor(x / dx)));
+        if blk < 0 || spray[blk] == 0u {
+            e -= 3.0 * step;
+            continue;
+        }
+        e -= step;
+        if x.y < t3_height(view.terrain, x.x, x.z) {
+            break;
+        }
+        let d = spray_density(x);
+        if d < 1e-3 {
+            continue;
+        }
+        let a = 1.0 - exp(-d * SPRAY_EXT * step);
+        let lit = view.sun * 1.1 * sun_visibility_1(x) + SNOW_SKY * 0.9;
+        light += trans * a * 0.95 * lit;
+        trans *= 1.0 - a;
+        if trans < 0.02 {
+            break;
+        }
+    }
+    let alpha = 1.0 - trans;
+    if alpha < 1e-3 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(tonemap(light / alpha) * alpha, alpha);
+}
+
 // ---- temporal anti-aliasing ----------------------------------------------------------------
 
 @group(3) @binding(0) var taa_current: texture_2d<f32>;
@@ -777,6 +945,7 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
 @group(3) @binding(2) var taa_depth: texture_depth_2d;
 @group(3) @binding(3) var taa_eye: texture_2d<f32>;
 @group(3) @binding(4) var taa_sampler: sampler;
+@group(3) @binding(5) var taa_spray: texture_2d<f32>; // spray volume, premultiplied, snow resolution
 
 struct TaaOut {
     @location(0) screen: vec4<f32>,
@@ -790,7 +959,9 @@ struct TaaOut {
 fn taa_fs(in: FsOut) -> TaaOut {
     let size = vec2<i32>(textureDimensions(taa_current));
     let px = vec2<i32>(in.pos.xy);
-    let cur = textureLoad(taa_current, px, 0).rgb;
+    // This frame: scene + snow surface, with the (lower-resolution) spray volume over it.
+    let spray_c = textureSampleLevel(taa_spray, taa_sampler, in.pos.xy / vec2<f32>(textureDimensions(taa_current)), 0.0);
+    let cur = textureLoad(taa_current, px, 0).rgb * (1.0 - spray_c.a) + spray_c.rgb;
     var out: TaaOut;
     out.screen = vec4<f32>(cur, 1.0);
     out.history = out.screen;
@@ -800,7 +971,9 @@ fn taa_fs(in: FsOut) -> TaaOut {
     var lo = cur;
     var hi = cur;
     for (var k = 0; k < 9; k++) {
-        let c = textureLoad(taa_current, clamp(px + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), size - 1), 0).rgb;
+        let q = clamp(px + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), size - 1);
+        let sq = textureSampleLevel(taa_spray, taa_sampler, (vec2<f32>(q) + 0.5) / vec2<f32>(size), 0.0);
+        let c = textureLoad(taa_current, q, 0).rgb * (1.0 - sq.a) + sq.rgb;
         lo = min(lo, c);
         hi = max(hi, c);
     }

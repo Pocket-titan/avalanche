@@ -250,6 +250,20 @@ Things learned:
 
   So Low/High release from somewhat shorter cuts than Medium for reasons other than
   softening (not monotonic in dx: likely cut and weak-zone discretisation). Open item.
+- **Snow type slider** (3D, after Stomakhin et al. 2013's powdery ↔ chunky control): −1 dry powder …
+  +1 wet and sticky. Changes only how released snow breaks up and flows: slab/bed softening
+  strain ×2^t, fast-debris friction 8.5° / 12° / 17°, and up to 150 Pa debris cohesion for wet
+  snow (never in the weak layer). Release is unchanged at every setting (`SNOW_TYPE=… --pst3`:
+  1 m holds, 2 m releases). Runout (`SNOW_TYPE=… --runout3`):
+
+  | snow type | runout x | peak mean speed |
+  |---|---|---|
+  | −1 dry powder | 51.5 m | 4.9 m/s |
+  | 0 default | 42.5 m | 3.7 m/s |
+  | +1 wet | 28.5 m | 2.2 m/s |
+
+  Limits found: >2× ductility or >~250 Pa cohesion glue a sliding slab to its bed (on a 42°
+  slope, debris at rest has only ~300 Pa of driving stress to spare).
 
 Performance (`sim-native --bench3`, M5 Pro, solver only per 60 Hz frame):
 

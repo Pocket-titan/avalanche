@@ -276,6 +276,9 @@ async function main() {
     );
   };
   quality.addEventListener("change", () => sim.setCellSize(Number(quality.value)));
+  const snowType = (v: number) =>
+    v <= -0.65 ? "dry powder" : v < -0.15 ? "dry" : v <= 0.15 ? "normal" : v < 0.65 ? "moist" : "wet, sticky";
+  bindRange("snow-type", snowType, (v) => sim.setSnowType(v), 150);
   bindRange("bowl", (v) => (v === 0 ? "flat" : `${(v * 100).toFixed(1)}`), (v) => sim.setBowl(v), 150);
   // Each mode has its own calibrated defaults (see PLAN.md); load them on switch.
   const DEFAULTS: Record<number, { slope: number }> = {
@@ -318,7 +321,7 @@ async function main() {
     layers.loadScenario(0);
     fillQuality(dim);
     if (coarse && dim === 3) sim.setCellSize(Number(quality.value));
-    for (const id of ["bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
+    for (const id of ["snow-type-row", "bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
       $(id).hidden = dim !== 3;
     if (dim !== 3) setTool(0);
     $("saw-hint").textContent =

@@ -113,6 +113,10 @@
       </label>
       <div id="layers" class="layers" aria-label="Snowpack layers, top to bottom"></div>
       <button id="add-layer" class="small">+ Add layer on top</button>
+      <label id="snow-type-row" title="How released snow breaks up and flows. Dry snow shatters into fast, fluid powder; wet snow comes apart in sticky clumps and flows slowly. What releases is unchanged.">
+        <span class="row">Snow type <output id="snow-type-value"></output></span>
+        <input id="snow-type" type="range" min="-1" max="1" step="0.05" value="0" />
+      </label>
       <label id="bowl-row">
         <span class="row">Gully <output id="bowl-value"></output></span>
         <input id="bowl" type="range" min="0" max="0.05" step="0.0025" value="0.01" />

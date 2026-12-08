@@ -173,9 +173,10 @@ pub fn debris_m(m_res: f64, grad_v: M3, m_dyn: f64, rate_scale: f64) -> f64 {
     m_dyn + (m_res - m_dyn) / (1.0 + rate / rate_scale)
 }
 
-/// 3D return mapping: cohesive Cam-Clay with damage, then Drucker–Prager when granular, with
-/// slope `m_res` (the residual slope, or `debris_m` of it).
-pub fn return_map3(f: M3, alpha: &mut f64, damage: &mut f64, mat: &MatConst, m_res: f64) -> M3 {
+/// 3D return mapping: cohesive Cam-Clay with damage, then Drucker–Prager `q ≤ m_res (p + c)`
+/// when granular, with slope `m_res` (the residual slope, or `debris_m` of it) and debris
+/// cohesion `c` (Pa).
+pub fn return_map3(f: M3, alpha: &mut f64, damage: &mut f64, mat: &MatConst, m_res: f64, c: f64) -> M3 {
     let (u, sig, v) = svd3(f);
     let eps = hencky3(sig);
     let tr = eps[0] + eps[1] + eps[2];
@@ -185,10 +186,10 @@ pub fn return_map3(f: M3, alpha: &mut f64, damage: &mut f64, mat: &MatConst, m_r
     let q = 1.5f64.sqrt() * 2.0 * mat.mu * dev_norm;
 
     let eps_new = if *damage >= 1.0 {
-        if p <= 0.0 {
-            [0.0; 3]
-        } else if q > m_res * p {
-            let k = m_res * p / q;
+        if p <= -c {
+            [c / (3.0 * mat.kappa); 3]
+        } else if q > m_res * (p + c) {
+            let k = m_res * (p + c) / q;
             dev.map(|d| d * k + tr / 3.0)
         } else {
             return f;
@@ -255,6 +256,8 @@ pub struct RefSolver3 {
     friction: f64,
     debris_m_dyn: f64,
     debris_rate: f64,
+    /// Debris cohesion per material (Pa): zero for weak layers.
+    debris_cohesion: Vec<f64>,
     terrain: Terrain3,
     grid_m: Vec<f64>,
     grid_mv: Vec<V3>,
@@ -285,8 +288,15 @@ impl RefSolver3 {
             dt: scene.dt as f64,
             mats: scene.config.materials().iter().map(MatConst::from3).collect(),
             friction: scene.config.ground_friction as f64,
-            debris_m_dyn: 3f64.sqrt() * (scene.config.debris_friction_dyn_deg as f64).to_radians().sin(),
+            debris_m_dyn: 3f64.sqrt() * (scene.config.debris_dyn_deg() as f64).to_radians().sin(),
             debris_rate: scene.config.debris_weakening_rate as f64,
+            debris_cohesion: scene
+                .config
+                .layers
+                .roles()
+                .iter()
+                .map(|r| if *r == sim_model::Role::Weak { 0.0 } else { scene.config.debris_cohesion() as f64 })
+                .collect(),
             terrain: scene.terrain.clone(),
             grid_m: vec![0.0; n],
             grid_mv: vec![[0.0; 3]; n],
@@ -411,7 +421,7 @@ impl RefSolver3 {
             if ctl.plastic {
                 let mat = &self.mats[q.material as usize];
                 let m_res = debris_m(mat.m_res, c, self.debris_m_dyn, self.debris_rate);
-                q.f = return_map3(q.f, &mut q.alpha, &mut q.damage, mat, m_res);
+                q.f = return_map3(q.f, &mut q.alpha, &mut q.damage, mat, m_res, self.debris_cohesion[q.material as usize]);
             }
         }
     }
@@ -451,7 +461,7 @@ mod tests {
             [[1.07, 0.0, 0.0], [0.0, 1.07, 0.0], [0.0, 0.0, 1.07]],
         ] {
             let (mut a, mut d) = (alpha0, 0.0);
-            let fe = return_map3(f, &mut a, &mut d, &mat, mat.m_res);
+            let fe = return_map3(f, &mut a, &mut d, &mat, mat.m_res, 0.0);
             let (_, sig, _) = svd3(fe);
             let eps = hencky3(sig);
             let tr = eps[0] + eps[1] + eps[2];

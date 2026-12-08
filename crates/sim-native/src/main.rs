@@ -391,6 +391,7 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     let sc = sim_model::Scenario::from_u8(scenario).expect("scenario id 0..3");
     config.layers = sc.snowpack(0.75, weak_p0_kpa * 1e3);
     // PST_DX: run at another resolution (as the Low/High quality presets do in the browser).
+    config.snow_type = std::env::var("SNOW_TYPE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     if let Some(dx) = std::env::var("PST_DX").ok().and_then(|v| v.parse().ok()) {
         config.dx = dx;
         config.layers.enforce_min_thickness(dx);
@@ -874,8 +875,15 @@ fn runout3(length: f32, seconds: f32, out_dir: &str) {
     // DEBRIS_DYN=<deg> / DEBRIS_RATE=<1/s>: override the rate-weakening debris friction.
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
     config.debris_friction_dyn_deg = env("DEBRIS_DYN").unwrap_or(config.debris_friction_dyn_deg);
+    config.snow_type = env("SNOW_TYPE").unwrap_or(0.0);
     config.debris_weakening_rate = env("DEBRIS_RATE").unwrap_or(config.debris_weakening_rate);
-    println!("debris friction: residual at rest → {}° when sheared fast (half at {} 1/s)", config.debris_friction_dyn_deg, config.debris_weakening_rate);
+    println!(
+        "snow type {}: debris friction residual at rest → {}° when sheared fast (half at {} 1/s), cohesion {} Pa",
+        config.snow_type,
+        config.debris_dyn_deg(),
+        config.debris_weakening_rate,
+        config.debris_cohesion()
+    );
     let scene = Scene3::build(config.clone());
     let live = scene.cornice_start() as usize;
     let densities: Vec<f32> = config.layers.iter().map(|l| l.material.density).collect();

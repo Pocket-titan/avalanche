@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::{Controls, JITTER, Scenario, SceneConfig, SnowMaterial, Snowpack, jitter};
+use crate::{Controls, JITTER, Role, Scenario, SceneConfig, SnowMaterial, Snowpack, jitter};
 
 /// Cell size (m) at which the 3D `softening_strain` values are calibrated (`--pst3`).
 pub const SOFTENING_REF_DX3: f32 = 0.25;
@@ -174,6 +174,13 @@ pub struct Scene3Config {
     pub debris_friction_dyn_deg: f32,
     /// Shear rate at which the debris friction is halfway between residual and dynamic (1/s).
     pub debris_weakening_rate: f32,
+    /// Snow character, from −1 (cold, dry powder) through 0 (default) to +1 (wet, sticky), after
+    /// the "powdery ↔ chunky" control of Stomakhin et al. 2013. It changes how released snow
+    /// breaks up and flows, not what releases: the weak layer is left alone. Dry snow shatters
+    /// into fine, fluid debris; wet snow deforms further before breaking, so it comes apart in
+    /// clumps, and its debris is cohesive and more frictional, so it flows slower and piles up
+    /// in lumps. See `materials`, `debris_dyn_deg` and `debris_cohesion`.
+    pub snow_type: f32,
     pub bowl: f32,
     pub roughness: f32,
     /// Spatial variability of weak-layer strength (fraction, e.g. 0.3 = up to +30%). Real weak layers
@@ -211,6 +218,7 @@ impl Default for Scene3Config {
             ground_friction: 2.0,
             debris_friction_dyn_deg: 12.0,
             debris_weakening_rate: 0.5,
+            snow_type: 0.0,
             bowl: 0.01,
             roughness: 0.15,
             weak_variability: 0.3,
@@ -226,9 +234,37 @@ impl Default for Scene3Config {
 }
 
 impl Scene3Config {
-    /// Layer materials as simulated at this cell size (see `SnowMaterial::regularized`).
+    /// Layer materials as simulated: regularised for the cell size (`SnowMaterial::regularized`),
+    /// and with the snow type applied. Wet snow takes up to 2× more plastic strain to break
+    /// (clumps), dry snow 2× less (shatters). More than 2× glues a sliding slab to its bed: its
+    /// base never fails. Weak layers keep their calibrated softening.
     pub fn materials(&self) -> Vec<SnowMaterial> {
-        self.layers.iter().map(|l| l.material.regularized(self.dx, SOFTENING_REF_DX3)).collect()
+        let ductility = 2f32.powf(self.snow_type.clamp(-1.0, 1.0));
+        self.layers
+            .iter()
+            .zip(self.layers.roles())
+            .map(|(l, role)| {
+                let mut m = l.material.regularized(self.dx, SOFTENING_REF_DX3);
+                if role != Role::Weak {
+                    m.softening_strain *= ductility;
+                }
+                m
+            })
+            .collect()
+    }
+
+    /// Friction angle of fast-sheared debris (°) for the snow type: ~8.5° for dry powder,
+    /// `debris_friction_dyn_deg` by default, ~17° for wet snow.
+    pub fn debris_dyn_deg(&self) -> f32 {
+        let t = self.snow_type.clamp(-1.0, 1.0);
+        self.debris_friction_dyn_deg + if t < 0.0 { 3.5 * t } else { 5.0 * t }
+    }
+
+    /// Cohesion of failed snow (Pa): zero for dry and default snow, rising to 150 Pa for wet
+    /// snow, so wet debris sticks together in lumps and holds steeper deposits. Keep it small: on
+    /// a 42° slope, debris at rest has only ~300 Pa of driving stress to spare.
+    pub fn debris_cohesion(&self) -> f32 {
+        150.0 * self.snow_type.clamp(0.0, 1.0)
     }
 
     pub fn total_thickness(&self) -> f32 {

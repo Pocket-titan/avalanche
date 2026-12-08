@@ -133,7 +133,8 @@ struct SimParams3 {
     plastic: u32,
     debris_m_dyn: f32,
     debris_rate: f32,
-    _pad: [f32; 2],
+    debris_cohesion: f32,
+    _pad: f32,
     terrain: GpuTerrain3,
 }
 
@@ -336,9 +337,10 @@ impl Solver3 {
             damping: 1.0,
             plastic: 1,
             // Same Drucker–Prager slope convention as SnowMaterial::residual_m3.
-            debris_m_dyn: 3f32.sqrt() * scene.config.debris_friction_dyn_deg.to_radians().sin(),
+            debris_m_dyn: 3f32.sqrt() * scene.config.debris_dyn_deg().to_radians().sin(),
             debris_rate: scene.config.debris_weakening_rate,
-            _pad: [0.0; 2],
+            debris_cohesion: scene.config.debris_cohesion(),
+            _pad: 0.0,
             terrain: (&scene.terrain).into(),
         };
         let params_buffer = init("sim params3", bytemuck::bytes_of(&params), U::UNIFORM | U::COPY_DST);

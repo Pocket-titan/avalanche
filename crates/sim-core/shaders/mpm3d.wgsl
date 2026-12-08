@@ -16,8 +16,8 @@ struct SimParams3 {
     plastic: u32,
     debris_m_dyn: f32, // Drucker–Prager slope of fast-sheared debris
     debris_rate: f32,  // shear rate halfway between residual and dynamic debris friction (1/s)
+    debris_cohesion: f32, // cohesion of failed snow (Pa); > 0 only for wet snow
     _pad0: f32,
-    _pad1: f32,
     terrain: Terrain3,
 };
 
@@ -278,13 +278,16 @@ fn update_constitutive(p: ptr<function, Particle3>, f: ptr<function, mat3x3<f32>
         let dev_norm = length(dev);
         let q = sqrt(1.5) * 2.0 * m.mu * dev_norm;
         if (*p).damage >= 1.0 {
-            if pressure <= 0.0 {
-                eps_new = vec3<f32>(0.0);
+            // Drucker–Prager cone q ≤ m (p + c), its apex at p = −c (c = debris cohesion). A failed
+            // weak layer stays cohesionless whatever the snow type, so release is unchanged.
+            let c = select(P.debris_cohesion, 0.0, m.role == ROLE_WEAK);
+            if pressure <= -c {
+                eps_new = vec3<f32>(c / (3.0 * m.kappa));
                 changed = true;
             } else {
                 let m_res = debris_m(m.m_res, unpack_mat3((*p).c));
-                if q > m_res * pressure {
-                    eps_new = dev * (m_res * pressure / q) + vec3<f32>(tr / 3.0);
+                if q > m_res * (pressure + c) {
+                    eps_new = dev * (m_res * (pressure + c) / q) + vec3<f32>(tr / 3.0);
                     changed = true;
                 }
             }

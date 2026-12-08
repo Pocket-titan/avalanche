@@ -239,6 +239,13 @@ impl Simulator {
         self.inner.set_config3(c);
     }
 
+    /// Snow character (3D): −1 dry powder, 0 default, +1 wet and sticky. Changes how released
+    /// snow breaks up and flows, not what releases. Rebuilds.
+    #[wasm_bindgen(js_name = setSnowType)]
+    pub fn set_snow_type(&mut self, t: f32) {
+        self.edit(|_| {}, |c| c.snow_type = t.clamp(-1.0, 1.0));
+    }
+
     /// Cross-slope curvature of the 3D terrain (1/m; 0 = planar, > 0 = gully). Rebuilds.
     #[wasm_bindgen(js_name = setBowl)]
     pub fn set_bowl(&mut self, k: f32) {

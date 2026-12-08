@@ -179,10 +179,37 @@ struct ViewUniforms3 {
     res_y: f32,
     /// Sunlight colour × intensity (linear RGB).
     sun: [f32; 3],
-    _pad1: f32,
+    /// Weight of the new frame in the temporal blend (1 = ignore history).
+    taa_alpha: f32,
+    /// Last frame's (unjittered) camera, for reprojecting the history.
+    prev_look_at: [f32; 3],
+    frame: u32,
+    prev_right_s: [f32; 3],
+    /// Sub-pixel camera offset this frame (NDC).
+    jitter_x: f32,
+    prev_up_s: [f32; 3],
+    jitter_y: f32,
 }
 
-const _: () = assert!(size_of::<ViewUniforms3>() == 272);
+const _: () = assert!(size_of::<ViewUniforms3>() == 320);
+
+/// Weight of each new frame in the temporal anti-aliasing blend: ~20 frames to converge.
+const TAA_ALPHA: f32 = 0.1;
+
+/// Halton(2, 3) sub-pixel offsets in (−0.5, 0.5) pixels, 8 per cycle.
+fn halton_jitter(i: u32) -> [f32; 2] {
+    let h = |mut i: u32, b: u32| {
+        let (mut f, mut r) = (1.0f32, 0.0f32);
+        while i > 0 {
+            f /= b as f32;
+            r += f * (i % b) as f32;
+            i /= b;
+        }
+        r
+    };
+    let k = i % 8 + 1;
+    [h(k, 2) - 0.5, h(k, 3) - 0.5]
+}
 
 const SHADOW_SIZE: u32 = 2048;
 /// Words before the lists in the visible-particle buffer: two DrawIndirectArgs.
@@ -217,6 +244,12 @@ struct Targets {
     group_blur_h: wgpu::BindGroup,
     group_blur_v: wgpu::BindGroup,
     group_composite: wgpu::BindGroup,
+    /// This frame's image before temporal anti-aliasing (screen size, output format).
+    color: wgpu::TextureView,
+    /// Accumulated images, ping-ponged: TAA reads one and writes the other.
+    history: [wgpu::TextureView; 2],
+    /// TAA bind groups: [i] reads history[i] (and writes history[1 - i]).
+    group_taa: [wgpu::BindGroup; 2],
 }
 
 pub struct Renderer3 {
@@ -244,6 +277,17 @@ pub struct Renderer3 {
     targets: Option<Targets>,
     pub color_mode: crate::ColorMode,
     time: f32,
+    format: wgpu::TextureFormat,
+    taa_layout: wgpu::BindGroupLayout,
+    taa: wgpu::RenderPipeline,
+    taa_sampler: wgpu::Sampler,
+    /// Which history texture holds the latest image.
+    taa_index: usize,
+    /// False until the history holds a frame of the current size.
+    taa_valid: bool,
+    frame_index: u32,
+    /// Last frame's camera (look_at, right_s, up_s), unjittered.
+    prev_view: Option<([f32; 3], [f32; 3], [f32; 3])>,
     /// Sun azimuth (degrees; 0 = from the downslope end (+x), 90 = from the +z side).
     pub sun_azimuth: f32,
     /// Sun elevation above the horizon (degrees).
@@ -465,6 +509,29 @@ impl Renderer3 {
             compilation_options: Default::default(),
             cache: None,
         });
+        let filterable = wgpu::TextureSampleType::Float { filterable: true };
+        let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render3 taa"),
+            entries: &[
+                texture_entry(0, filterable),
+                texture_entry(1, filterable),
+                texture_entry(2, wgpu::TextureSampleType::Depth),
+                texture_entry(3, unfilterable),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let taa_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("taa history"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let layout_taa = make_layout(&[Some(&layout0), None, None, Some(&taa_layout)]);
         let layout_main = make_layout(&[Some(&layout0), Some(&layout_shadow)]);
         let layout_screen = make_layout(&[Some(&layout0), Some(&layout_shadow), Some(&screen_layout)]);
 
@@ -584,6 +651,16 @@ impl Renderer3 {
                     depth: None,
                 },
             ),
+            taa: build(
+                &layout_taa,
+                PipelineSpec {
+                    label: "taa",
+                    vs: "fullscreen_vs",
+                    fs: Some("taa_fs"),
+                    targets: &[Some(wgpu::ColorTargetState::from(format)), Some(wgpu::ColorTargetState::from(format))],
+                    depth: None,
+                },
+            ),
             composite: build(
                 &layout_screen,
                 PipelineSpec {
@@ -607,6 +684,13 @@ impl Renderer3 {
             targets: None,
             color_mode: crate::ColorMode::default(),
             time: 0.0,
+            format,
+            taa_layout,
+            taa_sampler,
+            taa_index: 0,
+            taa_valid: false,
+            frame_index: 0,
+            prev_view: None,
             // Default: a low, warm late-afternoon sun from the other side (chosen by eye).
             sun_azimuth: -65.0,
             sun_elevation: 17.0,
@@ -642,6 +726,23 @@ impl Renderer3 {
             let group_blur_h = group([&eye_raw, &eye_smooth, &albedo, &eye_raw]); // renders to tmp
             let group_blur_v = group([&eye_raw, &eye_tmp, &albedo, &eye_tmp]); // renders to smooth
             let group_composite = group([&eye_raw, &eye_smooth, &albedo, &eye_tmp]);
+            let color = render_texture(device, "frame color", size, self.format);
+            let history = [0, 1].map(|_| render_texture(device, "taa history", size, self.format));
+            let group_taa = [0, 1].map(|i| {
+                let tex = |b, v| wgpu::BindGroupEntry { binding: b, resource: wgpu::BindingResource::TextureView(v) };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("render3 taa"),
+                    layout: &self.taa_layout,
+                    entries: &[
+                        tex(0, &color),
+                        tex(1, &history[i]),
+                        tex(2, &depth),
+                        tex(3, &eye_smooth),
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.taa_sampler) },
+                    ],
+                })
+            });
+            self.taa_valid = false;
             self.targets = Some(Targets {
                 size,
                 depth,
@@ -653,6 +754,9 @@ impl Renderer3 {
                 group_blur_h,
                 group_blur_v,
                 group_composite,
+                color,
+                history,
+                group_taa,
             });
         }
         self.targets.as_ref().unwrap()
@@ -698,6 +802,14 @@ impl Renderer3 {
         let lu = cross(light, lr);
         let d = scene.config.domain;
         let light_r = 0.5 * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        // Temporal anti-aliasing: a new sub-pixel camera offset each frame; history from last
+        // frame's camera. No usable history after a resize or on the first frame.
+        self.frame_index = self.frame_index.wrapping_add(1);
+        let j = halton_jitter(self.frame_index);
+        let (right_s, up_s) = (scale(right, 1.0 / half_w), scale(up, 1.0 / half_h));
+        let fresh = !self.taa_valid || self.targets.as_ref().is_none_or(|t| t.size != size);
+        let prev = self.prev_view.unwrap_or((cam.target, right_s, up_s));
+        self.prev_view = Some((cam.target, right_s, up_s));
         let u = ViewUniforms3 {
             look_at: cam.target,
             // Generous overlap so the smoothed surface has no holes.
@@ -729,7 +841,13 @@ impl Renderer3 {
             domain: d,
             res_y: snow_size(size)[1] as f32,
             sun: self.sun_light(),
-            _pad1: 0.0,
+            taa_alpha: if fresh { 1.0 } else { TAA_ALPHA },
+            prev_look_at: prev.0,
+            frame: self.frame_index,
+            prev_right_s: prev.1,
+            jitter_x: 2.0 * j[0] / size[0].max(1) as f32,
+            prev_up_s: prev.2,
+            jitter_y: 2.0 * j[1] / size[1].max(1) as f32,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
     }
@@ -845,7 +963,7 @@ impl Renderer3 {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene3"),
-                color_attachments: &[color(target, clear)],
+                color_attachments: &[color(&t.color, clear)],
                 depth_stencil_attachment: depth(&t.depth, wgpu::LoadOp::Clear(1.0)),
                 timestamp_writes: ts!("scene"),
                 ..Default::default()
@@ -864,7 +982,7 @@ impl Renderer3 {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite3"),
-                color_attachments: &[color(target, wgpu::LoadOp::Load)],
+                color_attachments: &[color(&t.color, wgpu::LoadOp::Load)],
                 depth_stencil_attachment: None,
                 timestamp_writes: ts!("composite"),
                 ..Default::default()
@@ -875,5 +993,22 @@ impl Renderer3 {
             pass.set_pipeline(&self.composite);
             pass.draw(0..3, 0..1);
         }
+        // 8. Temporal anti-aliasing: blend into the reprojected history, write screen + history.
+        {
+            let read = self.taa_index;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("taa3"),
+                color_attachments: &[color(target, clear), color(&t.history[1 - read], clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts!("taa"),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.group0, &[]);
+            pass.set_bind_group(3, &t.group_taa[read], &[]);
+            pass.set_pipeline(&self.taa);
+            pass.draw(0..3, 0..1);
+        }
+        self.taa_index = 1 - self.taa_index;
+        self.taa_valid = true;
     }
 }

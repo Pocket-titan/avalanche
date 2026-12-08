@@ -38,7 +38,13 @@ struct View3 {
     domain: vec3<f32>,
     res_y: f32,
     sun: vec3<f32>,           // sunlight colour × intensity (warmer and dimmer when low)
-    _pad1: f32,
+    taa_alpha: f32,           // weight of this frame in the temporal blend (1 = no history)
+    prev_look_at: vec3<f32>,  // last frame's camera, unjittered (TAA reprojection)
+    frame: u32,
+    prev_right_s: vec3<f32>,
+    jitter_x: f32,            // sub-pixel camera offset this frame (NDC)
+    prev_up_s: vec3<f32>,
+    jitter_y: f32,
 };
 
 @group(0) @binding(0) var<uniform> view: View3;
@@ -143,7 +149,8 @@ const SNOW_SKY = vec3<f32>(0.34, 0.45, 0.70);
 
 fn to_clip(p: vec3<f32>) -> vec4<f32> {
     let d = p - view.look_at;
-    return vec4<f32>(dot(d, view.right_s), dot(d, view.up_s), 0.5 - dot(d, view.depth_s), 1.0);
+    // Jittered by a sub-pixel offset that changes every frame; TAA averages it out.
+    return vec4<f32>(dot(d, view.right_s) + view.jitter_x, dot(d, view.up_s) + view.jitter_y, 0.5 - dot(d, view.depth_s), 1.0);
 }
 
 fn to_light_clip(p: vec3<f32>) -> vec4<f32> {
@@ -161,9 +168,12 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
     // 12-tap Poisson disc, ~3 texels (≈6 cm) wide: soft edges, and specks smaller than the
     // disc only darken partially instead of casting crisp lines.
     let texel = 3.0 / vec2<f32>(textureDimensions(shadow_map));
+    // The disc is rotated per point and per frame: the pattern turns into noise that TAA averages.
+    let a = 6.2832 * hash31(floor(p * 160.0) + vec3<f32>(f32(view.frame & 15u) * 7.0));
+    let rot = mat2x2<f32>(cos(a), sin(a), -sin(a), cos(a));
     var sum = 0.0;
     for (var i = 0; i < 12; i++) {
-        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + POISSON[i] * texel, c.z - 0.0015);
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * POISSON[i] * texel, c.z - 0.0015);
     }
     return sum / 12.0;
 }
@@ -648,8 +658,8 @@ const AO_DIRS = array<vec2<f32>, 12>(
 fn snow_ao(coord: vec2<i32>, e: f32) -> f32 {
     let radius_world = 0.7;
     let radius_px = clamp(radius_world * view.px_per_m, 3.0, 48.0);
-    // Rotate the sample ring per pixel (interleaved) to trade banding for fine noise.
-    let jitter = hash31(vec3<f32>(f32(coord.x), f32(coord.y), 1.0)) * 0.5 + 0.5;
+    // Rotate the sample ring per pixel and per frame: banding becomes noise that TAA averages.
+    let jitter = hash31(vec3<f32>(f32(coord.x), f32(coord.y), 1.0 + f32(view.frame & 15u))) * 0.5 + 0.5;
     var occ = 0.0;
     for (var i = 0; i < 12; i++) {
         let r = radius_px * (0.35 + 0.65 * fract(jitter + f32(i) * 0.37));
@@ -725,4 +735,60 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
         c += view.sun * 2.5 * smoothstep(0.9, 1.0, ndh);
     }
     return vec4<f32>(tonemap(c), smoothstep(0.0, 0.75, coverage));
+}
+
+// ---- temporal anti-aliasing ----------------------------------------------------------------
+
+@group(3) @binding(0) var taa_current: texture_2d<f32>;
+@group(3) @binding(1) var taa_history: texture_2d<f32>;
+@group(3) @binding(2) var taa_depth: texture_depth_2d;
+@group(3) @binding(3) var taa_eye: texture_2d<f32>;
+@group(3) @binding(4) var taa_sampler: sampler;
+
+struct TaaOut {
+    @location(0) screen: vec4<f32>,
+    @location(1) history: vec4<f32>,
+};
+
+/// Blend this frame into the accumulated history. The history is reprojected through the pixel's
+/// depth (snow surface, else terrain) and last frame's camera, then clamped to the colour range of
+/// this frame's 3×3 neighbourhood, so moving snow and disocclusions don't leave ghosts.
+@fragment
+fn taa_fs(in: FsOut) -> TaaOut {
+    let size = vec2<i32>(textureDimensions(taa_current));
+    let px = vec2<i32>(in.pos.xy);
+    let cur = textureLoad(taa_current, px, 0).rgb;
+    var out: TaaOut;
+    out.screen = vec4<f32>(cur, 1.0);
+    out.history = out.screen;
+    if view.taa_alpha >= 1.0 {
+        return out;
+    }
+    var lo = cur;
+    var hi = cur;
+    for (var k = 0; k < 9; k++) {
+        let c = textureLoad(taa_current, clamp(px + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), size - 1), 0).rgb;
+        lo = min(lo, c);
+        hi = max(hi, c);
+    }
+    // World position of this pixel (eye depth along view.eye; orthographic camera).
+    let snow_size = vec2<i32>(textureDimensions(taa_eye));
+    let es = textureLoad(taa_eye, clamp(vec2<i32>(in.pos.xy * view.snow_scale), vec2<i32>(0), snow_size - 1), 0).r;
+    let z = textureLoad(taa_depth, px, 0);
+    var uv = in.pos.xy / vec2<f32>(size);
+    if is_snow(es) || z < 1.0 {
+        let e = select((0.5 - z) * 4.0 * view.radius, es, is_snow(es));
+        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let p = view.look_at + view.right * (ndc.x * view.half_w) + view.up * (ndc.y * view.half_h) + view.eye * e;
+        let d = p - view.prev_look_at;
+        uv = vec2<f32>(dot(d, view.prev_right_s) * 0.5 + 0.5, 0.5 - dot(d, view.prev_up_s) * 0.5);
+    }
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return out;
+    }
+    let hist = clamp(textureSampleLevel(taa_history, taa_sampler, uv, 0.0).rgb, lo, hi);
+    let c = mix(hist, cur, view.taa_alpha);
+    out.screen = vec4<f32>(c, 1.0);
+    out.history = out.screen;
+    return out;
 }

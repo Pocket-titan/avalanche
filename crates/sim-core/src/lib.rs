@@ -96,6 +96,8 @@ pub enum Tool {
 const SNOWBALL_RADIUS: f32 = 0.5; // m: a 1 m ball, ~200 kg
 const SNOWBALL_DROP: f32 = 0.3; // m
 const SNOWBALL_SPEED: f32 = 1.0; // m/s down the fall line, already rolling
+/// Frames drawn after the last visible change while asleep: TAA blends 10% per frame.
+const TAA_SETTLE_FRAMES: u32 = 24;
 const SKIER_SPEED: f32 = 6.0; // m/s
 const SKIER_RADIUS: f32 = 0.7; // m
 const SKIER_DEPTH: f32 = 0.3; // load centre below the snow surface (m)
@@ -337,6 +339,8 @@ pub struct Simulator {
     quiet_ref: (u32, u32, u32),
     /// Something visible changed (camera, colours, sun, size...): redraw even while asleep.
     render_dirty: bool,
+    /// Frames still to draw while asleep, so temporal anti-aliasing settles.
+    taa_settle: u32,
     /// Simulated seconds per real second over the last frame (1 = real time).
     realtime_factor: f32,
 }
@@ -393,6 +397,7 @@ impl Simulator {
             quiet_time: 0.0,
             quiet_ref: (0, 0, 0),
             render_dirty: true,
+            taa_settle: 0,
             realtime_factor: 1.0,
         })
     }
@@ -867,11 +872,13 @@ impl Simulator {
             World::Two { pending, .. } => !pending.is_empty(),
             World::Three { pending, .. } => !pending.is_empty(),
         };
-        if self.asleep && !self.render_dirty && !pending_cuts {
+        if self.asleep && !self.render_dirty && !pending_cuts && self.taa_settle == 0 {
             self.realtime_factor = 0.0;
             self.last_substeps = 0;
             return;
         }
+        // After a change, keep drawing a few frames so temporal anti-aliasing converges.
+        self.taa_settle = if self.render_dirty { TAA_SETTLE_FRAMES } else { self.taa_settle.saturating_sub(1) };
         self.render_dirty = false;
         let Some(frame) = self.presenter.acquire(&self.ctx.device) else {
             return;

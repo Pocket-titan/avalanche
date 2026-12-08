@@ -883,7 +883,8 @@ fn bench_render(flow: bool) {
         // Default sun, then low and behind the slope (backlit: shows light through thin snow).
         for (suffix, az, el) in [("-close.ppm", renderer.sun_azimuth, renderer.sun_elevation), ("-back.ppm", 200.0, 20.0)] {
             (renderer.sun_azimuth, renderer.sun_elevation) = (az, el);
-            for _ in 0..10 {
+            // Enough frames for the temporal anti-aliasing to converge.
+            for _ in 0..30 {
                 let mut enc = ctx.device.create_command_encoder(&Default::default());
                 renderer.prepare(&ctx.queue, size, &close, &solver, 1.0 / 60.0);
                 renderer.draw(&ctx.device, &mut enc, &view, size, &solver, None);

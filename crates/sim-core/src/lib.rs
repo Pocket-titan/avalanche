@@ -383,8 +383,8 @@ impl Simulator {
             settled: false,
             brush: Brush::default(),
             pointer: None,
-            sun: (80.0, 53.0),
-            sun_intensity: 1.0,
+            sun: (-65.0, 17.0),
+            sun_intensity: 0.8,
             tool: Tool::default(),
             skier: None,
             pending_explosions: Vec::new(),
@@ -960,6 +960,9 @@ impl Simulator {
         }
         let World::Three { solver, .. } = &self.world else { return };
         let queue = &self.ctx.queue;
+        if substeps > 0 {
+            solver.record_balls(queue, encoder);
+        }
         if let Some(c) = self.pending_explosions.pop() {
             // ~1 kg charge at the surface: 1 m crater, kick fading out over 3.5 m.
             solver.record_impulse(queue, encoder, Impulse::explosive(c, 1.0, 3.5, 12.0));

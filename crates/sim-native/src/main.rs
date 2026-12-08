@@ -546,10 +546,29 @@ fn snowball3(weak_p0_kpa: f32) {
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     assert!(solver.record_snowball(&ctx.queue, &mut enc, c, r, v, omega));
     ctx.queue.submit(Some(enc.finish()));
+    // Like the app: one snowball pick-up pass per 60 Hz frame.
+    let frame = (1.0 / 60.0 / dt).round().max(1.0) as u32;
+    let run = |solver: &mut Solver3, t: &mut f32, seconds: f32| {
+        let mut left = (seconds / dt) as u32;
+        while left > 0 {
+            let k = left.min(frame);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record_balls(&ctx.queue, &mut enc);
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    let shell_id = solver.scene.shell_material();
     let ball_id = solver.scene.snowball_material();
     let start = solver.scene.spawn_start() as usize;
     println!("snowball r {r} m dropped at x {:.1} m (toe at {:.1} m), weak p0 {weak_p0_kpa} kPa", c[0], terrain.x_toe);
-    println!("{:>5} {:>6} {:>8} {:>7} {:>8} {:>9} {:>10} {:>9}", "t", "n", "x", "speed", "rms r", "spin w", "weak fail", "slab mov");
+    println!(
+        "{:>5} {:>6} {:>7} {:>8} {:>7} {:>8} {:>9} {:>10} {:>9}",
+        "t", "core", "shell", "x", "speed", "rms r", "spin w", "weak fail", "slab mov"
+    );
     for k in 0..=16 {
         if k > 0 {
             run(&mut solver, &mut t, 0.5);
@@ -573,11 +592,33 @@ fn snowball3(weak_p0_kpa: f32) {
             .sum::<f32>()
             / m;
         let speed = cv.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let shell = parts.iter().filter(|p| p.material == shell_id).count();
+        let nearest = parts[..start]
+            .iter()
+            .filter(|p| p.material < ball_id)
+            .map(|p| (0..3).map(|a| (p.x[a] - cx[a]).powi(2)).sum::<f32>().sqrt())
+            .fold(f32::INFINITY, f32::min);
+        if std::env::var("BALL_DEBUG").is_ok() {
+            let near = |d: f32| {
+                parts
+                    .iter()
+                    .filter(|p| p.material == shell_id)
+                    .filter(|p| (0..3).map(|a| (p.x[a] - cx[a]).powi(2)).sum::<f32>().sqrt() < d)
+                    .count()
+            };
+            println!(
+                "      centre y {:.2}, nearest snowpack particle {nearest:.3} m, shell within 0.8 m: {}, within 1.2 m: {}",
+                cx[1],
+                near(0.8),
+                near(1.2)
+            );
+        }
         let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
         println!(
-            "{:>5.1} {:>6} {:>8.2} {:>7.2} {:>8.3} {:>9.2} {:>9.1}% {:>8.1}%",
+            "{:>5.1} {:>6} {:>7} {:>8.2} {:>7.2} {:>8.3} {:>9.2} {:>9.1}% {:>8.1}%",
             0.5 * k as f32,
             ball.len(),
+            shell,
             cx[0],
             speed,
             rms,

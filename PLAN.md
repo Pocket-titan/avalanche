@@ -496,6 +496,14 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       the snowpack statistics), revived by `spawn3d.wgsl`. `sim-native --snowball3`: rolls down
       at up to ~8 m/s (spin ~¾ of pure rolling), crosses the toe intact and runs out to the end
       wall; it doesn't trigger the default snowpack.
+      Sticky growth and break-up (`ball3d.wgsl`, once per frame while a ball exists): GPU sums
+      give each ball's centre, velocity and core spread; snowpack snow it touches (within its
+      radius + 1.3 dx, MPM's contact distance) sticks with 8%/frame, is moved onto the ball's
+      surface with its rolling motion (otherwise it stays bonded to the snowpack and is left in
+      the groove) and becomes weaker "shell" snow. The radius comes from the shell snow actually
+      near the ball each frame (counting all picked-up snow ran away to 34 m³); capped at 2× the
+      start radius. Core p0 45 kPa: grows to ~1.4 m, sheds snow, cuts a groove, then breaks up on
+      the runout into a debris lobe.
 - [ ] Mobile/integrated GPU testing.
 
 ---

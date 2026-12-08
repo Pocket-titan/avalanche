@@ -607,11 +607,10 @@ impl Renderer3 {
             targets: None,
             color_mode: crate::ColorMode::default(),
             time: 0.0,
-            // Default: onto the slope face from downslope and across, ~41° above a 42° slope
-            // (from uphill it grazed the slope at ~14° and every bump cast a long shadow).
-            sun_azimuth: 80.0,
-            sun_elevation: 53.0,
-            sun_intensity: 1.0,
+            // Default: a low, warm late-afternoon sun from the other side (chosen by eye).
+            sun_azimuth: -65.0,
+            sun_elevation: 17.0,
+            sun_intensity: 0.8,
         }
     }
 

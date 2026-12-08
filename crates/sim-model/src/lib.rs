@@ -233,7 +233,9 @@ pub mod presets {
     };
     /// Packed, sticky snow for a rolled snowball: denser and more cohesive than a slab, and
     /// ductile (it deforms a lot before breaking up), so it holds together as it rolls and
-    /// picks up snow.
+    /// picks up snow, but breaks apart when it slams into the flatter runout (`--snowball3`:
+    /// 30 kPa burst at the toe as a bare 1 m ball, 60 kPa never broke, 45 kPa grows to ~1.4 m
+    /// and then breaks up on the runout).
     pub const SNOWBALL: SnowMaterial = SnowMaterial {
         youngs: 2.0e5,
         poisson: 0.3,
@@ -241,8 +243,21 @@ pub mod presets {
         friction_m: 1.2,
         cohesion_beta: 0.6,
         hardening_xi: 3.0,
-        p0: 100.0e3,
+        p0: 45.0e3,
         softening_strain: 0.8,
+        residual_friction_deg: 35.0,
+    };
+    /// Snow a rolling snowball has picked up: sticks to the ball but is less packed than its
+    /// core, so a thick shell sheds chunks and breaks off on impact.
+    pub const SNOWBALL_SHELL: SnowMaterial = SnowMaterial {
+        youngs: 1.5e5,
+        poisson: 0.3,
+        density: 350.0,
+        friction_m: 1.1,
+        cohesion_beta: 0.5,
+        hardening_xi: 2.0,
+        p0: 25.0e3,
+        softening_strain: 0.2,
         residual_friction_deg: 35.0,
     };
 }

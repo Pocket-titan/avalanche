@@ -212,6 +212,29 @@ struct SpawnParams {
     _pad: u32,
 }
 
+/// Must match `BallParams` in ball3d.wgsl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BallParams {
+    spawn_start: u32,
+    slots: u32,
+    slot_size: u32,
+    core_mat: u32,
+    shell_mat: u32,
+    frame: u32,
+    snow_vol: f32,
+    core_volume: f32,
+    pickup: f32,
+    min_speed: f32,
+    max_rms: f32,
+    gap: f32,
+    max_radius: f32,
+    _pad: [u32; 3],
+}
+
+/// Snowball pick-up: chance per frame that snowpack snow touching a rolling ball sticks to it.
+const BALL_PICKUP: f32 = 0.08;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct StatsParams {
@@ -223,6 +246,9 @@ struct StatsParams {
 
 const _: () = assert!(size_of::<GpuParticle3>() == 112);
 const _: () = assert!(size_of::<SpawnParams>() == 64);
+const _: () = assert!(size_of::<BallParams>() == 64);
+/// Words per slot in the `balls` buffer; must match SLOT_WORDS in ball3d.wgsl.
+const BALL_SLOT_WORDS: u64 = 10;
 const _: () = assert!(size_of::<GpuMaterial3>() == 48);
 const _: () = assert!(size_of::<GpuTerrain3>() == 48);
 const _: () = assert!(size_of::<SimParams3>() == 112);
@@ -288,8 +314,21 @@ pub struct Solver3 {
     spawn_params: wgpu::Buffer,
     spawn_group: wgpu::BindGroup,
     spawn: wgpu::ComputePipeline,
-    /// Next cornice slot to (re)use.
+    /// Next spawn slot to (re)use.
     next_slot: std::cell::Cell<u32>,
+
+    ball_params: wgpu::Buffer,
+    /// Per slot (BALL_SLOT_WORDS): core sums, carried shell counts and core spread (ball3d.wgsl).
+    balls: wgpu::Buffer,
+    ball_group: wgpu::BindGroup,
+    ball_sum: wgpu::ComputePipeline,
+    ball_spread: wgpu::ComputePipeline,
+    ball_size: wgpu::ComputePipeline,
+    accrete: wgpu::ComputePipeline,
+    /// Bit per spawn slot holding a snowball; volume (m³) of a fresh ball.
+    balls_active: std::cell::Cell<u32>,
+    ball_volume: std::cell::Cell<f32>,
+    ball_frame: std::cell::Cell<u32>,
 
     /// Live particles per grid cell (after a 4-word header: grid size, dx), for rendering.
     pub occupancy: wgpu::Buffer,
@@ -325,6 +364,8 @@ impl Solver3 {
         // Snowballs: the material after the layers (Scene3::snowball_material), snow-white.
         let ball = scene.config.snowball.regularized(scene.config.dx, sim_model::three::SOFTENING_REF_DX3);
         mats.push(GpuMaterial3::new(&ball, Role::Slab, [245, 247, 250]));
+        let shell = scene.config.snowball_shell.regularized(scene.config.dx, sim_model::three::SOFTENING_REF_DX3);
+        mats.push(GpuMaterial3::new(&shell, Role::Slab, [245, 247, 250]));
         let materials = init("materials3", bytemuck::cast_slice(&mats), U::STORAGE);
         let hm_data: Vec<f32> = scene.terrain.heightmap.as_ref().map_or_else(|| vec![0.0], |h| h.heights.clone());
         let heightmap = init("heightmap", bytemuck::cast_slice(&hm_data), U::STORAGE);
@@ -435,6 +476,18 @@ impl Solver3 {
         );
         let spawn_group = bind(device, &spawn_layout, &[&spawn_params, &particles, &materials]);
 
+        let ball_params = empty("ball params", size_of::<BallParams>() as u64, U::UNIFORM | U::COPY_DST);
+        let balls = empty("balls", scene.config.spawn_slots.max(1) as u64 * BALL_SLOT_WORDS * 4, U::STORAGE | U::COPY_DST);
+        let module = shader::module3(device, "ball3d.wgsl", include_str!("../shaders/ball3d.wgsl"));
+        let (ball_layout, mut ball_pipes) = pipelines_for_module(
+            device,
+            "ball3d.wgsl",
+            &module,
+            &[uniform(0), storage(1, false), storage(2, true), storage(3, false)],
+            &["ball_sum", "ball_spread", "ball_size", "accrete"],
+        );
+        let ball_group = bind(device, &ball_layout, &[&ball_params, &particles, &materials, &balls]);
+
         let mut header = grid.to_vec();
         header.push(scene.config.dx.to_bits());
         header.resize(4 + grid_nodes as usize, 0);
@@ -479,6 +532,16 @@ impl Solver3 {
             spawn_group,
             spawn: spawn.pop().unwrap(),
             next_slot: std::cell::Cell::new(0),
+            ball_params,
+            balls,
+            ball_group,
+            accrete: ball_pipes.pop().unwrap(),
+            ball_size: ball_pipes.pop().unwrap(),
+            ball_spread: ball_pipes.pop().unwrap(),
+            ball_sum: ball_pipes.pop().unwrap(),
+            balls_active: std::cell::Cell::new(0),
+            ball_volume: std::cell::Cell::new(0.0),
+            ball_frame: std::cell::Cell::new(0),
             occupancy,
             occupancy_group,
             occupancy_count: occupancy_count.pop().unwrap(),
@@ -613,6 +676,9 @@ impl Solver3 {
             _pad: 0,
         };
         queue.write_buffer(&self.spawn_params, 0, bytemuck::bytes_of(&params));
+        encoder.clear_buffer(&self.balls, slot as u64 * BALL_SLOT_WORDS * 4, Some(BALL_SLOT_WORDS * 4));
+        self.balls_active.set(self.balls_active.get() | 1 << slot);
+        self.ball_volume.set(4.0 / 3.0 * std::f32::consts::PI * radius.powi(3));
         self.grid_stale.set(true);
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("spawn3d"), timestamp_writes: None });
@@ -620,6 +686,60 @@ impl Solver3 {
         pass.set_bind_group(0, &self.spawn_group, &[]);
         pass.dispatch_workgroups(SPAWN_SLOT.div_ceil(64), 1, 1);
         true
+    }
+
+    /// Snowballs pick up snow (ball3d.wgsl): snowpack snow touching a rolling ball sticks to it as
+    /// shell snow, so the ball grows. Once per frame while a snowball exists; no-op otherwise.
+    pub fn record_balls(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+        let slots = self.scene.config.spawn_slots;
+        if self.balls_active.get() == 0 || slots == 0 {
+            return;
+        }
+        let frame = self.ball_frame.get().wrapping_add(1);
+        self.ball_frame.set(frame);
+        let spacing = self.scene.config.dx / self.scene.config.ppc_axis as f32;
+        let r0 = (self.ball_volume.get() * 3.0 / (4.0 * std::f32::consts::PI)).cbrt();
+        let params = BallParams {
+            spawn_start: self.scene.spawn_start(),
+            slots,
+            slot_size: SPAWN_SLOT,
+            core_mat: self.scene.snowball_material(),
+            shell_mat: self.scene.shell_material(),
+            frame,
+            snow_vol: spacing.powi(3),
+            core_volume: self.ball_volume.get(),
+            pickup: BALL_PICKUP,
+            min_speed: 0.5,
+            // An intact sphere has rms radius √(3/5)·r ≈ 0.77 r.
+            max_rms: 1.2 * r0,
+            gap: 1.3 * self.scene.config.dx,
+            max_radius: 2.0 * r0,
+            _pad: [0; 3],
+        };
+        queue.write_buffer(&self.ball_params, 0, bytemuck::bytes_of(&params));
+        // Clear this frame's words per slot: sums, this frame's carried count, spread. Last frame's
+        // carried count (the other parity) is kept: it sets the radius for counting.
+        let now = 7 + (frame & 1) as u64;
+        for s in 0..slots as u64 {
+            let base = s * BALL_SLOT_WORDS * 4;
+            encoder.clear_buffer(&self.balls, base, Some(7 * 4));
+            encoder.clear_buffer(&self.balls, base + now * 4, Some(4));
+            encoder.clear_buffer(&self.balls, base + 9 * 4, Some(4));
+        }
+        // Materials change mass (density): the fused scatter of the next substep must be redone.
+        self.grid_stale.set(true);
+        let mut pass =
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ball3d"), timestamp_writes: None });
+        pass.set_bind_group(0, &self.ball_group, &[]);
+        let reserve = (slots * SPAWN_SLOT).div_ceil(64);
+        pass.set_pipeline(&self.ball_sum);
+        pass.dispatch_workgroups(reserve, 1, 1);
+        pass.set_pipeline(&self.ball_spread);
+        pass.dispatch_workgroups(reserve, 1, 1);
+        pass.set_pipeline(&self.ball_size);
+        pass.dispatch_workgroups(self.scene.spawn_start().div_ceil(64), 1, 1);
+        pass.set_pipeline(&self.accrete);
+        pass.dispatch_workgroups(self.scene.spawn_start().div_ceil(64), 1, 1);
     }
 
     /// Recount live particles per grid cell (renderer culling of buried particles).
@@ -653,6 +773,7 @@ impl Solver3 {
 
     pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.copy_buffer_to_buffer(&self.snapshot, 0, &self.particles, 0, self.particles.size());
+        self.balls_active.set(0);
         self.grid_stale.set(true);
         self.stats_readback.clear();
     }

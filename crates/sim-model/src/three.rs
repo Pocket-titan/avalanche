@@ -200,6 +200,8 @@ pub struct Scene3Config {
     pub spawn_slots: u32,
     /// Material of spawned snowballs (`Scene3::snowball_material` is its id).
     pub snowball: SnowMaterial,
+    /// Material of snow a rolling snowball picks up (`Scene3::shell_material`).
+    pub snowball_shell: SnowMaterial,
 }
 
 /// Particles per spawn slot: a 16³ lattice, enough for a 1 m snowball at 6.25 cm spacing.
@@ -232,6 +234,7 @@ impl Default for Scene3Config {
             settle_damping: 6.0,
             spawn_slots: 3,
             snowball: crate::presets::SNOWBALL,
+            snowball_shell: crate::presets::SNOWBALL_SHELL,
         }
     }
 }
@@ -404,7 +407,7 @@ impl Scene3 {
             reserve,
         ));
 
-        let mats = || config.layers.iter().map(|l| l.material).chain([config.snowball]);
+        let mats = || config.layers.iter().map(|l| l.material).chain([config.snowball, config.snowball_shell]);
         let max_wave = mats().map(|m| m.wave_speed()).fold(0.0, f32::max);
         let dt = config.cfl * dx / (max_wave + config.max_flow_speed);
         let mass_ref = vol0 * mats().map(|m| m.density).fold(0.0, f32::max);
@@ -416,13 +419,22 @@ impl Scene3 {
         self.config.layers.len() as u32
     }
 
+    /// Material id of snow picked up by a snowball: the slot after the snowball's.
+    pub fn shell_material(&self) -> u32 {
+        self.config.layers.len() as u32 + 1
+    }
+
     /// Index of the first reserved spawn particle (the reserve runs to the end).
     pub fn spawn_start(&self) -> u32 {
         (self.particles.len() - (self.config.spawn_slots * SPAWN_SLOT) as usize) as u32
     }
 
     pub fn material(&self, id: u32) -> &crate::SnowMaterial {
-        if id == self.snowball_material() { &self.config.snowball } else { &self.config.layers[id as usize].material }
+        match id {
+            _ if id == self.snowball_material() => &self.config.snowball,
+            _ if id == self.shell_material() => &self.config.snowball_shell,
+            _ => &self.config.layers[id as usize].material,
+        }
     }
 }
 

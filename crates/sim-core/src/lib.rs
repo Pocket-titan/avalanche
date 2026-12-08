@@ -919,7 +919,7 @@ impl Simulator {
                 renderer.draw(&mut encoder, &view, solver, ts);
             }
             World::Three { solver, renderer, camera, .. } => {
-                let powder = solver.stats().is_some_and(|s| s.max_speed() > 1.5);
+                let powder = solver.stats().is_some_and(|s| s.max_speed() > render3::POWDER_SPEED);
                 renderer.prepare(&self.ctx.queue, size, camera, solver, dt, powder);
                 renderer.draw(&self.ctx.device, &mut encoder, &view, size, solver, self.timer.as_mut());
             }

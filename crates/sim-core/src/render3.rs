@@ -195,6 +195,9 @@ fn snow_size(size: [u32; 2]) -> [u32; 2] {
     let scale = (SNOW_PIXELS / pixels).sqrt().clamp(0.5, 1.0);
     size.map(|s| ((s as f32 * scale).ceil() as u32).max(1))
 }
+/// Speed above which broken-up snow emits powder (m/s). Powder clouds come from fast,
+/// disintegrated snow; below a few m/s the flow is a dense, visible granular avalanche.
+pub const POWDER_SPEED: f32 = 4.0;
 /// Every n-th particle emits powder; must match POWDER_STRIDE in render3d.wgsl.
 const POWDER_STRIDE: u32 = 8;
 const EYE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -727,7 +730,7 @@ impl Renderer3 {
             // Smooths particle-scale bumps but stops at fracture steps (crown, block edges).
             depth_sigma: 0.2,
             light_depth_s: scale(light, 1.0 / (2.0 * light_r)),
-            powder_speed: 1.5,
+            powder_speed: POWDER_SPEED,
             light_center: [0.5 * d[0], 0.5 * d[1], 0.5 * d[2]],
             res_x: snow_size(size)[0] as f32,
             terrain: (&scene.terrain).into(),

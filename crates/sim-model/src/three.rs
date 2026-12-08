@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use crate::{Controls, JITTER, Scenario, SceneConfig, Snowpack, jitter};
+use crate::{Controls, JITTER, Scenario, SceneConfig, SnowMaterial, Snowpack, jitter};
+
+/// Cell size (m) at which the 3D `softening_strain` values are calibrated (`--pst3`).
+pub const SOFTENING_REF_DX3: f32 = 0.25;
 
 /// A sampled terrain in domain coordinates: heights (m) on a regular grid over x ∈ [0, W],
 /// z ∈ [0, D], sampled bilinearly. Used for real terrain from elevation data.
@@ -223,6 +226,11 @@ impl Default for Scene3Config {
 }
 
 impl Scene3Config {
+    /// Layer materials as simulated at this cell size (see `SnowMaterial::regularized`).
+    pub fn materials(&self) -> Vec<SnowMaterial> {
+        self.layers.iter().map(|l| l.material.regularized(self.dx, SOFTENING_REF_DX3)).collect()
+    }
+
     pub fn total_thickness(&self) -> f32 {
         self.layers.iter().map(|l| l.thickness).sum()
     }

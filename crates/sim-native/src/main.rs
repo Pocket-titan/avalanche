@@ -390,6 +390,11 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     let mut config = Scene3Config { slope_deg, ..Default::default() };
     let sc = sim_model::Scenario::from_u8(scenario).expect("scenario id 0..3");
     config.layers = sc.snowpack(0.75, weak_p0_kpa * 1e3);
+    // PST_DX: run at another resolution (as the Low/High quality presets do in the browser).
+    if let Some(dx) = std::env::var("PST_DX").ok().and_then(|v| v.parse().ok()) {
+        config.dx = dx;
+        config.layers.enforce_min_thickness(dx);
+    }
     let weak_mask = config.layers.weak_mask();
     let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
     let terrain = solver.scene.terrain.clone();
@@ -421,7 +426,12 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     println!("{:>8} {:>10} {:>12} {:>12} {:>10}", "cut (m)", "removed", "weak failed", "slab moving", "max v");
     let x0 = 0.4 * terrain.x_toe;
     let d = config.domain[2];
-    for len in [0.0, 0.5, 1.0, 2.0, 4.0] {
+    // PST_CUTS="1.2,1.4": cut lengths to try (m).
+    let cuts: Vec<f32> = std::env::var("PST_CUTS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![0.0, 0.5, 1.0, 2.0, 4.0]);
+    for len in cuts {
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         solver.reset(&mut enc);
         ctx.queue.submit(Some(enc.finish()));

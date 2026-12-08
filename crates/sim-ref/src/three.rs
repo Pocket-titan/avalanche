@@ -283,7 +283,7 @@ impl RefSolver3 {
             grid,
             dx: scene.config.dx as f64,
             dt: scene.dt as f64,
-            mats: scene.config.layers.iter().map(|l| MatConst::from3(&l.material)).collect(),
+            mats: scene.config.materials().iter().map(MatConst::from3).collect(),
             friction: scene.config.ground_friction as f64,
             debris_m_dyn: 3f64.sqrt() * (scene.config.debris_friction_dyn_deg as f64).to_radians().sin(),
             debris_rate: scene.config.debris_weakening_rate as f64,

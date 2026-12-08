@@ -157,7 +157,20 @@ impl SnowMaterial {
     pub fn alpha0_3(&self) -> f32 {
         -(self.p0 / self.bulk3()).asinh() / self.hardening_xi
     }
+
+    /// This material as simulated on a grid of cell size `dx`, when its `softening_strain` was
+    /// calibrated at `ref_dx`. Softening localises in a band a few cells wide, so the fracture
+    /// energy (strength × softening strain × band width) would grow with the cell size: coarse
+    /// grids would make tougher snow. Scaling the softening strain by `ref_dx / dx` keeps the
+    /// fracture energy, and so the critical cut length, the same at every resolution (mesh
+    /// regularisation, as in Gaume et al. 2018 where the softening factor is ∝ dx).
+    pub fn regularized(&self, dx: f32, ref_dx: f32) -> SnowMaterial {
+        SnowMaterial { softening_strain: self.softening_strain * ref_dx / dx, ..*self }
+    }
 }
+
+/// Cell size (m) at which the 2D `softening_strain` values are calibrated (`--pst`).
+pub const SOFTENING_REF_DX: f32 = 0.1;
 
 /// Particle material ids are layer indices (bottom to top, < `MAX_LAYERS`).
 pub mod material_id {
@@ -275,6 +288,11 @@ impl Default for SceneConfig {
 }
 
 impl SceneConfig {
+    /// Layer materials as simulated at this cell size (see `SnowMaterial::regularized`).
+    pub fn materials(&self) -> Vec<SnowMaterial> {
+        self.layers.iter().map(|l| l.material.regularized(self.dx, SOFTENING_REF_DX)).collect()
+    }
+
     /// Settling schedule: gravity ramps up over the first half of `settle_time` with
     /// damping and no plasticity; afterwards the full model runs undamped.
     pub fn controls_at(&self, t: f32) -> Controls {

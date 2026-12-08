@@ -151,7 +151,7 @@ impl RefSolver {
             grid_h: h,
             dx: scene.config.dx as f64,
             dt: scene.dt as f64,
-            mats: scene.config.layers.iter().map(|l| MatConst::from(&l.material)).collect(),
+            mats: scene.config.materials().iter().map(MatConst::from).collect(),
             friction: scene.config.ground_friction as f64,
             terrain: scene.terrain,
             grid_m: vec![0.0; w * h],

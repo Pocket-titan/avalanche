@@ -182,9 +182,14 @@ const _: () = assert!(size_of::<CutSegment>() == 32);
 const _: () = assert!(size_of::<GpuStats>() == 32);
 
 /// One GPU material per layer, with its role and display colour.
-pub(crate) fn materials_for<M>(layers: &Snowpack, make: impl Fn(&SnowMaterial, Role, [u8; 3]) -> M) -> Vec<M> {
+/// `mats` are the layers' materials as simulated (regularised for the cell size).
+pub(crate) fn materials_for<M>(
+    layers: &Snowpack,
+    mats: &[SnowMaterial],
+    make: impl Fn(&SnowMaterial, Role, [u8; 3]) -> M,
+) -> Vec<M> {
     let (roles, colors) = (layers.roles(), layers.colors());
-    layers.iter().zip(roles).zip(colors).map(|((l, r), c)| make(&l.material, r, c)).collect()
+    mats.iter().zip(roles).zip(colors).map(|((m, r), c)| make(m, r, c)).collect()
 }
 
 pub fn initial_particles(scene: &Scene) -> Vec<GpuParticle> {
@@ -339,7 +344,7 @@ impl Solver {
             bytemuck::cast_slice(if particles_init.is_empty() { &placeholder } else { &particles_init });
         let particles = init("particles", particle_bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let snapshot = init("particles snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
-        let mats = materials_for(&scene.config.layers, GpuMaterial::new);
+        let mats = materials_for(&scene.config.layers, &scene.config.materials(), GpuMaterial::new);
         let materials = init("materials", bytemuck::cast_slice(&mats), U::STORAGE);
 
         let params = SimParams {

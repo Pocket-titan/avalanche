@@ -319,7 +319,7 @@ impl Solver3 {
             bytemuck::cast_slice(if particles_init.is_empty() { &placeholder } else { &particles_init });
         let particles = init("particles3", particle_bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let snapshot = init("particles3 snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
-        let mats = materials_for(&scene.config.layers, GpuMaterial3::new);
+        let mats = materials_for(&scene.config.layers, &scene.config.materials(), GpuMaterial3::new);
         let materials = init("materials3", bytemuck::cast_slice(&mats), U::STORAGE);
         let hm_data: Vec<f32> = scene.terrain.heightmap.as_ref().map_or_else(|| vec![0.0], |h| h.heights.clone());
         let heightmap = init("heightmap", bytemuck::cast_slice(&hm_data), U::STORAGE);

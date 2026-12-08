@@ -236,6 +236,20 @@ Things learned:
   (stauchwall). The box was made taller (24 m) to lengthen the slope.
 - The 3D residual Drucker–Prager slope is matched in shear (√3·sin φ, like 2D); the
   triaxial-compression match made debris ~5° too frictional and slabs never slid.
+- **Mesh regularisation of softening** (as Gaume et al. 2018 scale their softening factor with dx):
+  `softening_strain` is calibrated at dx 0.1 (2D) / 0.25 (3D) and scaled by `ref_dx / dx`
+  (`SnowMaterial::regularized`), so fracture energy no longer grows with the cell size. In
+  practice it barely matters: the weak layer is so brittle that release is strength-driven.
+  Critical cut (`PST_DX=… PST_CUTS=… --pst3`, 42°, 15 kPa), before → after:
+
+  | dx | critical cut |
+  |---|---|
+  | 0.35 (Low) | 1.0–1.1 m → 1.0–1.1 m |
+  | 0.25 (Medium) | 1.4–1.6 m (calibration, unchanged) |
+  | 0.20 (High) | 1.1–1.2 m → 1.1–1.2 m |
+
+  So Low/High release from somewhat shorter cuts than Medium for reasons other than
+  softening (not monotonic in dx: likely cut and weak-zone discretisation). Open item.
 
 Performance (`sim-native --bench3`, M5 Pro, solver only per 60 Hz frame):
 

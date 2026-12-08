@@ -458,7 +458,18 @@ struct PtOut {
     @location(0) local: vec2<f32>,
     @location(1) albedo: vec3<f32>,
     @location(2) eye_depth: f32,
+    @location(3) @interpolate(flat) radius: f32,
 };
+
+/// Per-particle size factor in [0.8, 1.2] (hash of the particle index): identical spheres on a
+/// near-regular lattice read as a regular bump pattern under a low sun.
+fn size_jitter(i: u32) -> f32 {
+    var h = i * 0x9e3779b9u;
+    h ^= h >> 16u;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13u;
+    return 0.8 + 0.4 * f32(h & 0xffffu) / 65535.0;
+}
 
 fn particle_albedo(p: Particle3) -> vec3<f32> {
     switch view.color_mode {
@@ -492,10 +503,12 @@ fn particle_albedo(p: Particle3) -> vec3<f32> {
 @vertex
 fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PtOut {
     // Instances index the snow list (live particles not buried from the eye).
-    let p = particles[visible[VISIBLE_HEADER + ii]];
+    let idx = visible[VISIBLE_HEADER + ii];
+    let p = particles[idx];
     var out: PtOut;
     let c = QUAD[vi] * 2.0 - 1.0;
-    let r = 0.5 * view.point_size;
+    let r = 0.5 * view.point_size * size_jitter(idx);
+    out.radius = r;
     // The quad sits at the sphere's front so the hardware depth test needs no per-fragment
     // depth: writing frag_depth would disable hidden-surface removal on tile-based GPUs, and
     // every buried particle layer would be shaded.
@@ -518,7 +531,7 @@ fn pt_fs(in: PtOut) -> PtFrag {
         discard;
     }
     // Sphere imposter: the visible point is closer to the eye than the centre.
-    let e = in.eye_depth + 0.5 * view.point_size * sqrt(1.0 - r2);
+    let e = in.eye_depth + in.radius * sqrt(1.0 - r2);
     var out: PtFrag;
     out.eye_depth = e;
     out.albedo = vec4<f32>(in.albedo, 1.0);
@@ -538,22 +551,42 @@ fn blur(coord: vec2<i32>, dir: vec2<i32>) -> f32 {
     }
     let size = vec2<i32>(textureDimensions(tex_blur_in));
     let radius_px = clamp(view.blur_world * view.px_per_m, 1.0, 32.0);
-    // At most ~9 taps per direction; the tap spacing grows with the radius.
-    let step = max(1, i32(ceil(radius_px / 4.0)));
-    let n = i32(radius_px) / step;
+    // At most ~13 taps per direction; the tap spacing grows with the radius. Sparse, regular taps
+    // alias against the particle bumps (grid and streak patterns), so the taps are offset by a
+    // per-pixel, per-frame fraction of a step: the aliasing turns into noise that TAA averages.
+    let step = max(1.0, radius_px / 6.0);
+    let n = i32(radius_px / step);
     let sigma_px = radius_px * 0.5;
+    let shift = hash31(vec3<f32>(vec2<f32>(coord), f32(view.frame & 15u) + f32(dir.y) * 17.0)) - 0.5;
+    // Local depth slope along `dir`: a surface seen at an angle changes depth steadily across the
+    // screen; comparing taps with that trend (not the centre's depth) lets the blur smooth such
+    // surfaces while still stopping at real steps (crown, block edges).
+    // Measured across the filter width (neighbouring texels mostly see the particle bumps); if a
+    // step (crack, block edge) lies within that, over half and then a quarter of it.
+    var slope = 0.0;
+    for (var level = 0; level < 3; level++) {
+        let reach = max(1, i32(radius_px) >> u32(level));
+        let dp = textureLoad(tex_blur_in, clamp(coord + dir * reach, vec2<i32>(0), size - 1), 0).r;
+        let dm = textureLoad(tex_blur_in, clamp(coord - dir * reach, vec2<i32>(0), size - 1), 0).r;
+        if is_snow(dp) && is_snow(dm) && abs(dp - dm) < 4.0 * view.depth_sigma * f32(reach) / radius_px {
+            slope = (dp - dm) / (2.0 * f32(reach));
+            break;
+        }
+    }
     var sum = 0.0;
     var wsum = 0.0;
     for (var k = -n; k <= n; k++) {
-        let c = clamp(coord + dir * (k * step), vec2<i32>(0), size - 1);
+        let off = (f32(k) + select(shift, 0.0, k == 0)) * step;
+        let c = clamp(coord + dir * i32(round(off)), vec2<i32>(0), size - 1);
         let d = textureLoad(tex_blur_in, c, 0).r;
         if !is_snow(d) {
             continue;
         }
-        let x = f32(k * step) / sigma_px;
-        let dz = (d - center) / view.depth_sigma;
+        let x = off / sigma_px;
+        let dz = (d - (center + slope * round(off))) / view.depth_sigma;
         let w = exp(-0.5 * (x * x + dz * dz));
-        sum += w * d;
+        // Smooth relative to the slope trend so the result stays on the tilted surface.
+        sum += w * (d - slope * round(off));
         wsum += w;
     }
     return sum / max(wsum, 1e-6);

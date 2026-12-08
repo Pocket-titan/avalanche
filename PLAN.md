@@ -502,8 +502,10 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       surface with its rolling motion (otherwise it stays bonded to the snowpack and is left in
       the groove) and becomes weaker "shell" snow. The radius comes from the shell snow actually
       near the ball each frame (counting all picked-up snow ran away to 34 m³); capped at 2× the
-      start radius. Core p0 45 kPa: grows to ~1.4 m, sheds snow, cuts a groove, then breaks up on
-      the runout into a debris lobe.
+      start radius. Tuned down (it was too sticky and lifted snow from below as it sank into its
+      groove): only snow ahead of the ball (forward half), 6%/frame, cap 1.6× radius, only while
+      intact (core rms ≤ 0.9 r) and faster than 1.5 m/s. Core p0 38 kPa: picks up ~100 particles,
+      breaks up where the slope flattens, and stops collecting once broken.
 - [ ] Mobile/integrated GPU testing.
 
 ---

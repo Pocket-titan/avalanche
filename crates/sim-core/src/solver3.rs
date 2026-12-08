@@ -233,7 +233,7 @@ struct BallParams {
 }
 
 /// Snowball pick-up: chance per frame that snowpack snow touching a rolling ball sticks to it.
-const BALL_PICKUP: f32 = 0.08;
+const BALL_PICKUP: f32 = 0.06;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -709,11 +709,12 @@ impl Solver3 {
             snow_vol: spacing.powi(3),
             core_volume: self.ball_volume.get(),
             pickup: BALL_PICKUP,
-            min_speed: 0.5,
+            // Only a rolling, intact ball picks up snow: not the slow remains of one that broke.
+            min_speed: 1.5,
             // An intact sphere has rms radius √(3/5)·r ≈ 0.77 r.
-            max_rms: 1.2 * r0,
+            max_rms: 0.9 * r0,
             gap: 1.3 * self.scene.config.dx,
-            max_radius: 2.0 * r0,
+            max_radius: 1.6 * r0,
             _pad: [0; 3],
         };
         queue.write_buffer(&self.ball_params, 0, bytemuck::bytes_of(&params));

@@ -243,7 +243,7 @@ pub mod presets {
         friction_m: 1.2,
         cohesion_beta: 0.6,
         hardening_xi: 3.0,
-        p0: 45.0e3,
+        p0: 38.0e3,
         softening_strain: 0.8,
         residual_friction_deg: 35.0,
     };

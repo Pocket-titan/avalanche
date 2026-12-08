@@ -155,7 +155,10 @@ fn accrete(@builtin(global_invocation_id) id: vec3<u32>) {
         let r = radius(atomicLoad(&balls[carried_now(s)]));
         let d = p.x - bl.c;
         let dist = length(d);
-        if r < B.max_radius && dist < r + B.gap && hash_u(i * 31u + B.frame * 7919u) < B.pickup {
+        // Only snow the ball ploughs into (ahead of it), never snow straight underneath: picking
+        // that up dug the ball into its own groove and lifted snow from below.
+        let ahead = dot(d, normalize(bl.v)) > 0.0;
+        if r < B.max_radius && ahead && dist < r + B.gap && hash_u(i * 31u + B.frame * 7919u) < B.pickup {
             // Stick it onto the ball: move it onto the ball's surface (closing MPM's ~1-cell
             // contact gap, so the ball's grid support carries it) and give it the ball's rolling
             // motion. ω = n × v / r with n pointing from the snow into the ball.

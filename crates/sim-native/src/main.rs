@@ -506,9 +506,10 @@ fn pst3(weak_p0_kpa: f32, slope_deg: f32, scenario: u8) {
     }
 }
 
-/// Cornice drop (3D): settle, drop a block like the Cornice tool at 1/3 of the slope, and report
-/// whether the slab releases.
-fn cornice3(weak_p0_kpa: f32) {
+/// Snowball (3D): drop a 1 m snowball near the top of the default slope and track its centre,
+/// speed, size (rms radius: grows as it picks up snow, jumps if it breaks apart) and the
+/// snowpack's response.
+fn snowball3(weak_p0_kpa: f32) {
     use sim_model::three::{Scene3, Scene3Config};
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
@@ -530,20 +531,57 @@ fn cornice3(weak_p0_kpa: f32) {
         }
     };
     run(&mut solver, &mut t, config.settle_time);
-    let (x, z) = (0.33 * terrain.x_toe, 0.5 * config.domain[2]);
+    let (x, z) = (0.25 * terrain.x_toe, 0.5 * config.domain[2]);
     let n = terrain.normal(x, z);
     let total = config.total_thickness();
-    let surface = [x + n[0] * total, terrain.height(x, z) + n[1] * total, z + n[2] * total];
-    let center = [surface[0], surface[1] + 1.5 + 0.5, surface[2]];
+    let r = 0.5;
+    let c = [0, 1, 2].map(|k| [x, terrain.height(x, z), z][k] + n[k] * (total + r + 0.3));
+    let down = {
+        let d = [n[0] * n[1], n[1] * n[1] - 1.0, n[2] * n[1]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        d.map(|v| v / l)
+    };
+    let v = down.map(|d| d * 1.0);
+    let omega = [n[1] * v[2] - n[2] * v[1], n[2] * v[0] - n[0] * v[2], n[0] * v[1] - n[1] * v[0]].map(|w| w / r);
     let mut enc = ctx.device.create_command_encoder(&Default::default());
-    solver.record_spawn(&ctx.queue, &mut enc, center, [0.75, 0.5, 1.5], [0.0; 3], config.layers.len() as u32 - 1);
+    assert!(solver.record_snowball(&ctx.queue, &mut enc, c, r, v, omega));
     ctx.queue.submit(Some(enc.finish()));
-    for k in 1..=3 {
-        run(&mut solver, &mut t, 2.0);
+    let ball_id = solver.scene.snowball_material();
+    let start = solver.scene.spawn_start() as usize;
+    println!("snowball r {r} m dropped at x {:.1} m (toe at {:.1} m), weak p0 {weak_p0_kpa} kPa", c[0], terrain.x_toe);
+    println!("{:>5} {:>6} {:>8} {:>7} {:>8} {:>9} {:>10} {:>9}", "t", "n", "x", "speed", "rms r", "spin w", "weak fail", "slab mov");
+    for k in 0..=16 {
+        if k > 0 {
+            run(&mut solver, &mut t, 0.5);
+        }
+        let parts = solver.read_particles(&ctx.device, &ctx.queue);
+        let ball: Vec<_> = parts[start..].iter().filter(|p| p.material == ball_id).collect();
+        let m = ball.len() as f32;
+        let cx = [0, 1, 2].map(|a| ball.iter().map(|p| p.x[a]).sum::<f32>() / m);
+        let cv = [0, 1, 2].map(|a| ball.iter().map(|p| p.v[a]).sum::<f32>() / m);
+        let rms = (ball.iter().map(|p| (0..3).map(|a| (p.x[a] - cx[a]).powi(2)).sum::<f32>()).sum::<f32>() / m).sqrt();
+        // Spin about the centre: mean |r × (v − v_c)| / |r|².
+        let spin = ball
+            .iter()
+            .map(|p| {
+                let d = [0, 1, 2].map(|a| p.x[a] - cx[a]);
+                let u = [0, 1, 2].map(|a| p.v[a] - cv[a]);
+                let cr = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+                let d2 = d.iter().map(|v| v * v).sum::<f32>().max(1e-6);
+                (cr.iter().map(|v| v * v).sum::<f32>()).sqrt() / d2
+            })
+            .sum::<f32>()
+            / m;
+        let speed = cv.iter().map(|v| v * v).sum::<f32>().sqrt();
         let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
         println!(
-            "weak p0 {weak_p0_kpa} kPa, t = {} s after drop: weak failed {:.1}%, slab moving {:.1}%",
-            2 * k,
+            "{:>5.1} {:>6} {:>8.2} {:>7.2} {:>8.3} {:>9.2} {:>9.1}% {:>8.1}%",
+            0.5 * k as f32,
+            ball.len(),
+            cx[0],
+            speed,
+            rms,
+            spin,
             100.0 * s.weak_failed_fraction(),
             100.0 * s.moving_fraction()
         );
@@ -690,7 +728,7 @@ fn bench3_flow() {
 }
 
 /// Headless 3D render benchmark: per-pass GPU times at a few resolutions, for the settled
-/// snowpack and (optionally, `--bench-render flow`) mid-avalanche with powder.
+/// snowpack and (optionally, `--bench-render flow`) mid-avalanche.
 fn bench_render(flow: bool) {
     use sim_core::{Camera3, CutSegment3, GpuTimer, Renderer3};
     use sim_model::three::{Scene3, Scene3Config};
@@ -759,7 +797,7 @@ fn bench_render(flow: bool) {
                 }
             }
             let mut enc = ctx.device.create_command_encoder(&Default::default());
-            renderer.prepare(&ctx.queue, size, &camera, &solver, 1.0 / 60.0, flow);
+            renderer.prepare(&ctx.queue, size, &camera, &solver, 1.0 / 60.0);
             renderer.draw(&ctx.device, &mut enc, &view, size, &solver, Some(&mut timer));
             timer.resolve(&mut enc);
             ctx.queue.submit(Some(enc.finish()));
@@ -806,7 +844,7 @@ fn bench_render(flow: bool) {
             (renderer.sun_azimuth, renderer.sun_elevation) = (az, el);
             for _ in 0..10 {
                 let mut enc = ctx.device.create_command_encoder(&Default::default());
-                renderer.prepare(&ctx.queue, size, &close, &solver, 1.0 / 60.0, flow);
+                renderer.prepare(&ctx.queue, size, &close, &solver, 1.0 / 60.0);
                 renderer.draw(&ctx.device, &mut enc, &view, size, &solver, None);
                 ctx.queue.submit(Some(enc.finish()));
                 ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
@@ -917,7 +955,7 @@ fn runout3(length: f32, seconds: f32, out_dir: &str) {
         config.debris_cohesion()
     );
     let scene = Scene3::build(config.clone());
-    let live = scene.cornice_start() as usize;
+    let live = scene.spawn_start() as usize;
     let densities: Vec<f32> = config.layers.iter().map(|l| l.material.density).collect();
     let spacing = config.dx / config.ppc_axis as f32;
     let mut solver = Solver3::new(&ctx.device, scene);
@@ -1122,8 +1160,8 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--bench-render") {
         return bench_render(args.get(i + 1).is_some_and(|a| a == "flow"));
     }
-    if let Some(i) = args.iter().position(|a| a == "--cornice3") {
-        return cornice3(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15.0));
+    if let Some(i) = args.iter().position(|a| a == "--snowball3") {
+        return snowball3(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(15.0));
     }
     if let Some(i) = args.iter().position(|a| a == "--runout3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);

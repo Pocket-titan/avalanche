@@ -231,6 +231,20 @@ pub mod presets {
         softening_strain: 0.05,
         residual_friction_deg: 35.0,
     };
+    /// Packed, sticky snow for a rolled snowball: denser and more cohesive than a slab, and
+    /// ductile (it deforms a lot before breaking up), so it holds together as it rolls and
+    /// picks up snow.
+    pub const SNOWBALL: SnowMaterial = SnowMaterial {
+        youngs: 2.0e5,
+        poisson: 0.3,
+        density: 400.0,
+        friction_m: 1.2,
+        cohesion_beta: 0.6,
+        hardening_xi: 3.0,
+        p0: 100.0e3,
+        softening_strain: 0.8,
+        residual_friction_deg: 35.0,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

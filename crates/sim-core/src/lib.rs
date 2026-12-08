@@ -87,14 +87,15 @@ pub enum Tool {
     Skier,
     /// Click to set off a charge (3D).
     Explosive,
-    /// Click to drop a broken-off cornice block onto the slope (3D).
-    Cornice,
+    /// Click to drop a sticky snowball onto the slope; it rolls down (3D).
+    Snowball,
 }
 
 /// Skier load: ~80 kg + skis, spread through the top of the snowpack under the skis.
-/// Cornice block half-size (m: along the fall line, up, across) and drop height above the snow.
-const CORNICE_HALF: [f32; 3] = [0.75, 0.5, 1.5];
-const CORNICE_DROP: f32 = 1.5;
+/// Snowball radius, drop height of its underside above the snow and initial rolling speed.
+const SNOWBALL_RADIUS: f32 = 0.5; // m: a 1 m ball, ~200 kg
+const SNOWBALL_DROP: f32 = 0.3; // m
+const SNOWBALL_SPEED: f32 = 1.0; // m/s down the fall line, already rolling
 const SKIER_SPEED: f32 = 6.0; // m/s
 const SKIER_RADIUS: f32 = 0.7; // m
 const SKIER_DEPTH: f32 = 0.3; // load centre below the snow surface (m)
@@ -323,10 +324,11 @@ pub struct Simulator {
     pointer: Option<PointerState>,
     /// Sun (azimuth, elevation) in degrees for the 3D renderer.
     sun: (f32, f32),
+    sun_intensity: f32,
     pub tool: Tool,
     skier: Option<Skier>,
     pending_explosions: Vec<[f32; 3]>,
-    pending_cornices: Vec<[f32; 3]>,
+    pending_snowballs: Vec<[f32; 3]>,
     /// Snowpack at rest: no simulation until something happens (cut, trigger, reset, rebuild).
     asleep: bool,
     /// How long the snowpack has been quiet (s).
@@ -382,10 +384,11 @@ impl Simulator {
             brush: Brush::default(),
             pointer: None,
             sun: (80.0, 53.0),
+            sun_intensity: 1.0,
             tool: Tool::default(),
             skier: None,
             pending_explosions: Vec::new(),
-            pending_cornices: Vec::new(),
+            pending_snowballs: Vec::new(),
             asleep: false,
             quiet_time: 0.0,
             quiet_ref: (0, 0, 0),
@@ -430,6 +433,7 @@ impl Simulator {
         self.world = Self::build_world(&self.ctx, &self.presenter, dim, &self.config2, &self.config3, self.color_mode);
         if let World::Three { renderer, .. } = &mut self.world {
             (renderer.sun_azimuth, renderer.sun_elevation) = self.sun;
+            renderer.sun_intensity = self.sun_intensity;
         }
         if let (World::Three { camera, .. }, Some(old)) = (&mut self.world, old_cam) {
             let fresh = *camera;
@@ -444,7 +448,7 @@ impl Simulator {
         self.frame_ms = 0.0;
         self.skier = None;
         self.pending_explosions.clear();
-        self.pending_cornices.clear();
+        self.pending_snowballs.clear();
         self.wake();
     }
 
@@ -583,7 +587,7 @@ impl Simulator {
             || self.pointer.is_some()
             || self.skier.is_some()
             || !self.pending_explosions.is_empty()
-            || !self.pending_cornices.is_empty()
+            || !self.pending_snowballs.is_empty()
             || self.pending_reset;
         let Some(s) = self.world.solver().stats() else { return };
         let r = (s.weak_failed, s.slab_moving, s.removed);
@@ -615,7 +619,7 @@ impl Simulator {
             Tool::Saw => self.push_cut(h, h),
             // Queued until settling finishes (applied in record_triggers).
             Tool::Explosive => self.pending_explosions.push(h),
-            Tool::Cornice => self.pending_cornices.push(h),
+            Tool::Snowball => self.pending_snowballs.push(h),
             Tool::Skier => self.skier = Some(Skier { path: vec![h], s: 0.0, recording: true }),
         }
     }
@@ -638,7 +642,7 @@ impl Simulator {
                     sk.path.push(h);
                 }
             }
-            Tool::Explosive | Tool::Cornice => {}
+            Tool::Explosive | Tool::Snowball => {}
         }
         if let Some(p) = &mut self.pointer {
             p.last = hit;
@@ -706,6 +710,15 @@ impl Simulator {
         if let World::Three { renderer, .. } = &mut self.world {
             renderer.sun_azimuth = azimuth_deg;
             renderer.sun_elevation = elevation_deg;
+        }
+    }
+
+    /// Sunlight brightness for the 3D view (1 = default). Kept across rebuilds.
+    pub fn set_sun_intensity(&mut self, intensity: f32) {
+        self.redraw();
+        self.sun_intensity = intensity;
+        if let World::Three { renderer, .. } = &mut self.world {
+            renderer.sun_intensity = intensity;
         }
     }
 
@@ -919,8 +932,7 @@ impl Simulator {
                 renderer.draw(&mut encoder, &view, solver, ts);
             }
             World::Three { solver, renderer, camera, .. } => {
-                let powder = solver.stats().is_some_and(|s| s.max_speed() > render3::POWDER_SPEED);
-                renderer.prepare(&self.ctx.queue, size, camera, solver, dt, powder);
+                renderer.prepare(&self.ctx.queue, size, camera, solver, dt);
                 renderer.draw(&self.ctx.device, &mut encoder, &view, size, solver, self.timer.as_mut());
             }
         }
@@ -940,7 +952,7 @@ impl Simulator {
         self.frame += 1;
     }
 
-    /// Explosives, cornice drops and the skier load (3D). One impulse per frame: its parameters are a uniform.
+    /// Explosives, snowballs and the skier load (3D). One impulse per frame: its parameters are a uniform.
     fn record_triggers(&mut self, encoder: &mut wgpu::CommandEncoder, substeps: u32) {
         // Triggers made during settling wait for it to finish (it becomes the reset snapshot).
         if !self.settled {
@@ -953,17 +965,24 @@ impl Simulator {
             solver.record_impulse(queue, encoder, Impulse::explosive(c, 1.0, 3.5, 12.0));
             return;
         }
-        if let Some(c) = self.pending_cornices.pop() {
-            // A broken-off cornice: a 1.5 × 1 × 3 m block (along × up × across) of the top
-            // layer's snow, ~1 t, released 1.5 m above the surface (hits at ~5–6 m/s).
+        if let Some(c) = self.pending_snowballs.pop() {
+            // Dropped just above the clicked point, already rolling slowly down the fall line
+            // (spin matched to roll without slipping); gravity does the rest.
             let cfg = &solver.scene.config;
-            let half = CORNICE_HALF;
-            let ceiling = cfg.domain[1] - 4.0 * cfg.dx - half[1];
-            // Keep the block inside the box walls.
-            let inside = |v: f32, k: usize| v.clamp(half[k] + 3.0 * cfg.dx, cfg.domain[k] - half[k] - 3.0 * cfg.dx);
-            let center = [inside(c[0], 0), (c[1] + CORNICE_DROP + half[1]).min(ceiling), inside(c[2], 2)];
-            let top_layer = cfg.layers.len() as u32 - 1;
-            solver.record_spawn(queue, encoder, center, half, [0.0; 3], top_layer);
+            let r = SNOWBALL_RADIUS;
+            let n = solver.scene.terrain.normal(c[0], c[2]);
+            // Down the fall line: gravity projected onto the surface.
+            let down = normalize3([n[0] * n[1], n[1] * n[1] - 1.0, n[2] * n[1]]);
+            let margin = r + 3.0 * cfg.dx;
+            let ceiling = cfg.domain[1] - margin;
+            let center = [
+                (c[0] + n[0] * (r + SNOWBALL_DROP)).clamp(margin, cfg.domain[0] - margin),
+                (c[1] + n[1] * (r + SNOWBALL_DROP)).min(ceiling),
+                (c[2] + n[2] * (r + SNOWBALL_DROP)).clamp(margin, cfg.domain[2] - margin),
+            ];
+            let v = down.map(|d| d * SNOWBALL_SPEED);
+            let omega = cross3(n, v).map(|w| w / r);
+            solver.record_snowball(queue, encoder, center, r, v, omega);
             return;
         }
         let frame_dt = substeps as f32 * solver.scene.dt;
@@ -1032,4 +1051,13 @@ impl Simulator {
             _ => Status::Stable,
         }
     }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize3(a: [f32; 3]) -> [f32; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
+    a.map(|c| c / l)
 }

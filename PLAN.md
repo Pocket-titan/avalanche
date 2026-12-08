@@ -147,8 +147,9 @@ sim.stats();                     // fps, particle count, substeps, released mass
   (glints), good sky and sun lighting with shadows.
 - **Particle surface:** screen-space surface reconstruction (depth smoothing + normals), so it
   isn't rendered as dots.
-- **Powder cloud:** separate cheap volumetric effect (ray-marched density) emitted by fast-moving
-  surface particles. MPM doesn't model the suspension layer, so this is a visual effect.
+- **Powder cloud:** removed. Sprite puffs read as a flat white haze that covered the whole slab,
+  and fading in and out at a speed threshold looked wrong. A ray-marched density volume would be
+  the way back, if ever. MPM doesn't model the suspension layer, so it would be visual only.
 - Real-time ray tracing is out of scope while simulating. A progressive path-traced "cinematic
   replay" mode is a possible stretch goal.
 - 2D phase: clean side-view cross-section with particles coloured by layer, damage, or velocity.
@@ -303,8 +304,7 @@ Visual fixes:
       reconstructed from the smoothed depth.
 - [x] Snow material: wrap lighting (cheap subsurface look), blue-tinted shadow/scatter, soft
       highlight, sparse sparkle glints, ACES tone curve.
-- [x] Powder cloud: soft premultiplied puffs from every 4th particle above 1.5 m/s; the pass is
-      skipped entirely when nothing moves.
+- [x] ~~Powder cloud~~ (removed later: it hid the avalanche in a flat white haze).
 - [x] Per-pass GPU timing in the stats panel (`sim · shadow · scene · particles · blur · composite · powder`).
 - Canvas pixel ratio capped at 1.5 (the smoothed surface doesn't need 2×).
 - WebGPU uncaptured errors are logged in the browser (Chrome rejected a derivative in
@@ -487,12 +487,15 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       as on avalanche terrain maps) drawn from the same Terrarium tiles (zoom 10–15, shared tile
       cache, no extra service or dependency). Drag/scroll/click; the loader then searches only
       100 m around a map pick (600 m for the approximate presets).
-- [x] Cornice fall trigger: click to drop a rounded 1.5 × 1 × 3 m block (~1 t) of the top layer's
-      snow from 1.5 m above the surface. Uses reserved inactive particles (3 slots × 4096 at the
-      end of the buffer, reused in turn; excluded from the snowpack statistics), revived by
-      `spawn3d.wgsl`. The block shatters into debris on impact. Default snowpack
-      (`sim-native --cornice3 <kPa>`): 15 and 13 kPa hold (≤ 1% of the weak layer fails), 11 kPa
-      releases (97% failed, 60% of the slab sliding).
+- [x] Snowball trigger (replaced the cornice drop): click to drop a sticky 1 m snowball (~200 kg)
+      0.3 m above the snow, already rolling at 1 m/s down the fall line (spin = n × v / r, with
+      the matching affine velocity). Own material (`presets::SNOWBALL`, the material slot after
+      the layers): dense, cohesive, ductile packing snow; at p0 30 kPa it burst at the toe, 60 kPa
+      holds. Sampled 2× finer than the snowpack (≤ 16³ lattice) so it is round. Uses reserved
+      inactive particles (3 slots × 4096 at the end of the buffer, reused in turn; excluded from
+      the snowpack statistics), revived by `spawn3d.wgsl`. `sim-native --snowball3`: rolls down
+      at up to ~8 m/s (spin ~¾ of pure rolling), crosses the toe intact and runs out to the end
+      wall; it doesn't trigger the default snowpack.
 - [ ] Mobile/integrated GPU testing.
 
 ---

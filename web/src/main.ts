@@ -42,7 +42,7 @@ function bindRange(id: string, format: (v: number) => string, apply: (v: number)
 
 const STATUS = [
   { title: "Settling…", detail: "The snowpack is settling under gravity.", cls: "" },
-  { title: "Stable", detail: "Drag across the snowpack to cut it. Try the pink weak layer.", cls: "" },
+  { title: "Stable", detail: "Drag across the snowpack to cut it. Try the teal weak layer.", cls: "" },
   { title: "Cracking…", detail: "The weak layer is failing.", cls: "cracking" },
   { title: "Avalanche!", detail: "", cls: "avalanche" },
 ];
@@ -321,7 +321,7 @@ async function main() {
     layers.loadScenario(0);
     fillQuality(dim);
     if (coarse && dim === 3) sim.setCellSize(Number(quality.value));
-    for (const id of ["snow-type-row", "bowl-row", "sun-az-row", "sun-el-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
+    for (const id of ["snow-type-row", "bowl-row", "sun-az-row", "sun-el-row", "sun-intensity-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
       $(id).hidden = dim !== 3;
     if (dim !== 3) setTool(0);
     $("saw-hint").textContent =
@@ -426,13 +426,13 @@ async function main() {
   window.addEventListener("resize", () => mapDialog.open && slopeMap.resize());
   $("terrain-area").addEventListener("change", () => terrainSource.value !== "synthetic" && loadTerrain());
 
-  // Trigger tools (skier, explosive and cornice are 3D only).
+  // Trigger tools (skier, explosive and snowball are 3D only).
   let tool = 0;
   const TOOL_HINTS = [
     "",
     "Draw a route on the slope; when you let go, a skier skis it at 6 m/s, carving a track and loading the snowpack.",
     "Click on the snow to set off a charge.",
-    "Click on the snow to drop a cornice block (~1 t, 3 m wide) onto it from 1.5 m up.",
+    "Click on the slope to drop a sticky 1 m snowball (~200 kg); it rolls down.",
   ];
   const toolButtons = [...document.querySelectorAll<HTMLButtonElement>("#tools button")];
   const setTool = (t: number) => {
@@ -456,6 +456,7 @@ async function main() {
     sim.setSun(Number($<HTMLInputElement>("sun-az").value), Number($<HTMLInputElement>("sun-el").value));
   bindRange("sun-az", (v) => `${v.toFixed(0)}°`, applySun);
   bindRange("sun-el", (v) => `${v.toFixed(0)}°`, applySun);
+  bindRange("sun-intensity", (v) => `${Math.round(v * 100)}%`, (v) => sim.setSunIntensity(v));
   const colorMode = $<HTMLSelectElement>("color-mode");
   colorMode.addEventListener("change", () => sim.setColorMode(Number(colorMode.value)));
 

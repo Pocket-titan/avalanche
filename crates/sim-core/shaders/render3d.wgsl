@@ -6,7 +6,6 @@
 //   particles  sphere imposters → eye depth (R32F) + albedo, depth-tested against terrain
 //   blur_h/v   bilateral blur of the eye depth → smooth snow surface
 //   composite  normals from the smoothed depth, snow shading (wrap light, blue shadows, sparkle)
-//   powder     soft translucent puffs around fast-moving particles
 //
 // The camera (and the sun) are orthographic, given by pre-scaled basis vectors.
 
@@ -32,12 +31,14 @@ struct View3 {
     light_up_s: vec3<f32>,
     depth_sigma: f32,         // bilateral depth tolerance (m)
     light_depth_s: vec3<f32>,
-    powder_speed: f32,        // speed above which particles emit powder (m/s)
+    _pad0: f32,
     light_center: vec3<f32>,
     res_x: f32,               // snow-texture resolution
     terrain: Terrain3,
     domain: vec3<f32>,
     res_y: f32,
+    sun: vec3<f32>,           // sunlight colour × intensity (warmer and dimmer when low)
+    _pad1: f32,
 };
 
 @group(0) @binding(0) var<uniform> view: View3;
@@ -136,7 +137,6 @@ const QUAD = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
     vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
 );
-const SUN = vec3<f32>(1.0, 0.95, 0.88);
 const SKY = vec3<f32>(0.42, 0.55, 0.80);
 // Sky light on snow: the open sky's blue, which is what colours snow shadows.
 const SNOW_SKY = vec3<f32>(0.34, 0.45, 0.70);
@@ -222,7 +222,7 @@ fn shade_ground(albedo: vec3<f32>, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     let vis = sun_visibility(p, n);
     let sun = max(dot(n, view.light), 0.0) * vis;
     let sky = 0.5 + 0.5 * n.y;
-    return tonemap(albedo * (SUN * 2.2 * sun + SKY * 0.9 * sky));
+    return tonemap(albedo * (view.sun * 2.2 * sun + SKY * 0.9 * sky));
 }
 
 // ---- fullscreen + sky ---------------------------------------------------------------
@@ -706,68 +706,23 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     let diffuse = max((vec3<f32>(ndl) + wrap) / (1.0 + wrap), vec3<f32>(0.0)) * vis;
     // Sunlight shining through thin snow (block edges, crack lips, chunks): it comes out of the
     // shadowed side blue-tinted, fading with the thickness crossed.
-    let through = SUN * 0.7 * exp(-sun_thickness(p) / SNOW_MFP) * (1.0 - vis);
+    let through = view.sun * 0.7 * exp(-sun_thickness(p) / SNOW_MFP) * (1.0 - vis);
     // Shadowed snow is lit by the blue sky and glows slightly blue from scattering.
     let sky = SNOW_SKY * (0.55 + 0.45 * n.y);
     // Snow reflects ~90% of light, so shadows are also filled by sunlight bounced off the lit
     // snow around them: bright, blue shadows rather than grey ones.
-    let bounce = SUN * 0.12 * (0.6 + 0.4 * (1.0 - n.y));
+    let bounce = view.sun * 0.12 * (0.6 + 0.4 * (1.0 - n.y));
     let scatter = vec3<f32>(0.70, 0.82, 1.0) * 0.18 * (1.0 - vis * max(ndl, 0.0));
     // Soft, sky-dominated light; AO darkens the sky term fully and the sun a little, which is
     // what gives cracks, block gaps and the crown their depth.
-    var c = albedo * (SUN * 1.6 * diffuse * mix(0.6, 1.0, ao) + (sky * 0.9 + bounce + scatter) * ao + through);
+    var c = albedo * (view.sun * 1.6 * diffuse * mix(0.6, 1.0, ao) + (sky * 0.9 + bounce + scatter) * ao + through);
 
     // Broad soft highlight + sparse sparkle glints (ice crystals catching the sun).
     let h = normalize(view.light + view.eye);
     let ndh = max(dot(n, h), 0.0);
-    c += SUN * 0.25 * pow(ndh, 40.0) * vis;
+    c += view.sun * 0.25 * pow(ndh, 40.0) * vis;
     if hash3(floor(p * 30.0)) > 0.997 && ndh > 0.9 && vis > 0.5 {
-        c += SUN * 2.5 * smoothstep(0.9, 1.0, ndh);
+        c += view.sun * 2.5 * smoothstep(0.9, 1.0, ndh);
     }
     return vec4<f32>(tonemap(c), smoothstep(0.0, 0.75, coverage));
-}
-
-// ---- powder cloud -------------------------------------------------------------------------
-
-struct PowderOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) local: vec2<f32>,
-    @location(1) alpha: f32,
-};
-
-const POWDER_STRIDE: u32 = 8u; // must match render3.rs
-
-@vertex
-fn powder_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PowderOut {
-    var out: PowderOut;
-    out.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    // Only every POWDER_STRIDE-th particle emits powder (fill rate), and only broken-up snow
-    // (debris) moving fast: an intact sliding slab throws up no cloud.
-    let p = particles[ii * POWDER_STRIDE];
-    let speed = length(p.v);
-    if p.material == DEAD || p.damage < 1.0 || speed < view.powder_speed {
-        return out;
-    }
-    let c = QUAD[vi] * 2.0 - 1.0;
-    // Puffs grow with speed and sit slightly behind and above the particle. Thin: a cloud
-    // builds up only where much debris moves fast, and the flow stays visible through it.
-    let r = clamp(0.1 * speed, 0.4, 1.5);
-    let center = p.x - p.v * 0.05 + vec3<f32>(0.0, 0.3 * r, 0.0);
-    out.pos = to_clip(center + (view.right * c.x + view.up * c.y) * r);
-    out.local = c;
-    out.alpha = 0.12 * smoothstep(view.powder_speed, view.powder_speed * 2.5, speed);
-    return out;
-}
-
-@fragment
-fn powder_fs(in: PowderOut) -> @location(0) vec4<f32> {
-    let r2 = dot(in.local, in.local);
-    if r2 > 1.0 {
-        discard;
-    }
-    let a = in.alpha * exp(-3.0 * r2);
-    // Lit from the sun's side, bluer on the far side of each puff: shaded, not a flat glow.
-    let lit = 0.6 + 0.4 * clamp(dot(vec2<f32>(in.local.x, -in.local.y), normalize(vec2<f32>(dot(view.light, view.right), dot(view.light, view.up)) + 1e-4)), -1.0, 1.0);
-    let c = tonemap(vec3<f32>(0.92, 0.95, 1.0) * (SUN * 0.9 * lit + SKY * 0.6));
-    return vec4<f32>(c * a, a); // premultiplied alpha
 }

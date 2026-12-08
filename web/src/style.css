@@ -84,7 +84,7 @@ button.small { font-size: 12px; padding: 3px 8px; flex: none; }
   background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); border-radius: 4px; padding: 2px 4px; }
 .layer .ops { display: flex; gap: 2px; }
 .layer .ops button { padding: 1px 5px; font-size: 11px; flex: none; }
-.layer.weak select { border-color: rgba(214, 128, 196, 0.7); }
+.layer.weak select { border-color: rgba(40, 190, 200, 0.7); }
 
 /* Help dialog */
 dialog#help-dialog {

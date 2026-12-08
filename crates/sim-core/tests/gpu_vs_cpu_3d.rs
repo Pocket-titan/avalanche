@@ -100,7 +100,7 @@ fn gpu3_matches_cpu3_reference() {
 
     run_both(&ctx, &mut gpu, &mut cpu, &mut t, 200);
     let parts = gpu.read_particles(&ctx.device, &ctx.queue);
-    let snowpack = &parts[..scene.cornice_start() as usize];
+    let snowpack = &parts[..scene.spawn_start() as usize];
     let dead = snowpack.iter().filter(|p| p.material == material_id::DEAD).count();
     let yielded =
         cpu.particles.iter().zip(&scene.particles).filter(|(c, p)| (c.alpha - p.alpha as f64).abs() > 1e-4).count();
@@ -161,7 +161,7 @@ fn explosive_makes_a_crater_and_kicks_snow() {
     solver.record_impulse(&ctx.queue, &mut enc, sim_core::Impulse::explosive(surface, 1.0, 3.5, 12.0));
     ctx.queue.submit(Some(enc.finish()));
     let parts = solver.read_particles(&ctx.device, &ctx.queue);
-    let snowpack = &parts[..scene.cornice_start() as usize];
+    let snowpack = &parts[..scene.spawn_start() as usize];
     let dead = snowpack.iter().filter(|p| p.material == sim_model::material_id::DEAD).count();
     let kicked = parts.iter().filter(|p| p.v.iter().map(|c| c * c).sum::<f32>().sqrt() > 1.0).count();
     eprintln!("explosive: {dead} removed, {kicked} kicked > 1 m/s");
@@ -203,41 +203,42 @@ fn gpu3_matches_cpu3_on_heightmap_terrain() {
 }
 
 #[test]
-fn cornice_drop_falls_and_lands() {
+fn snowball_falls_lands_and_rolls_downhill() {
     let Some(ctx) = gpu() else { return };
     let scene = small_scene(12.0e3);
     let mut solver = Solver3::new(&ctx.device, scene.clone());
     let t = scene.terrain.clone();
     let total = scene.config.total_thickness();
-    let (x, z) = (4.0, 1.5);
+    let (x, z, r) = (3.0, 1.5, 0.5);
     let top = t.height(x, z) + total;
-    let center = [x, top + 1.5, z];
-    let half = [0.6, 0.4, 0.6];
+    let center = [x, top + r + 0.5, z];
     let alive = |parts: &[sim_core::GpuParticle3]| parts.iter().filter(|p| p.material != material_id::DEAD).count();
     let before = alive(&solver.read_particles(&ctx.device, &ctx.queue));
     let mut enc = ctx.device.create_command_encoder(&Default::default());
-    assert!(solver.record_spawn(&ctx.queue, &mut enc, center, half, [0.0; 3], CLASSIC_SLAB));
+    assert!(solver.record_snowball(&ctx.queue, &mut enc, center, r, [0.0; 3], [0.0; 3]));
     ctx.queue.submit(Some(enc.finish()));
     let spawned = solver.read_particles(&ctx.device, &ctx.queue);
-    let start = scene.cornice_start() as usize;
-    let block: Vec<_> = spawned[start..].iter().filter(|p| p.material != material_id::DEAD).collect();
-    assert_eq!(alive(&spawned) - before, block.len());
-    assert!(block.len() > 300, "{} particles", block.len());
-    let mean_y = |ps: &[&sim_core::GpuParticle3]| ps.iter().map(|p| p.x[1]).sum::<f32>() / ps.len() as f32;
-    let y0 = mean_y(&block);
+    let start = scene.spawn_start() as usize;
+    let ball_id = scene.snowball_material();
+    let ball: Vec<_> = spawned[start..].iter().filter(|p| p.material == ball_id).collect();
+    assert_eq!(alive(&spawned) - before, ball.len());
+    assert!(ball.len() > 1000, "{} particles", ball.len());
+    let mean = |ps: &[&sim_core::GpuParticle3], a: usize| ps.iter().map(|p| p.x[a]).sum::<f32>() / ps.len() as f32;
+    let (x0, y0) = (mean(&ball, 0), mean(&ball, 1));
 
-    // Fall for 1 s (plastic, full gravity).
+    // 1 s with full gravity and plasticity: it should drop onto the slope and roll downhill (+x).
     solver.set_controls(&ctx.queue, sim_model::Controls { gravity_scale: 1.0, damping_rate: 0.0, plastic: true });
     let steps = (1.0 / scene.dt) as u32;
     let mut enc = ctx.device.create_command_encoder(&Default::default());
     solver.record(&mut enc, steps, None);
     ctx.queue.submit(Some(enc.finish()));
     let after = solver.read_particles(&ctx.device, &ctx.queue);
-    let block: Vec<_> = after[start..].iter().filter(|p| p.material != material_id::DEAD).collect();
-    let y1 = mean_y(&block);
+    let ball: Vec<_> = after[start..].iter().filter(|p| p.material == ball_id).collect();
+    let (x1, y1) = (mean(&ball, 0), mean(&ball, 1));
     let finite = after.iter().all(|p| p.x.iter().chain(&p.v).all(|c| c.is_finite()));
-    eprintln!("cornice: {} particles, mean y {y0:.2} -> {y1:.2} m (snow top {top:.2} m)", block.len());
+    eprintln!("snowball: {} particles, x {x0:.2} -> {x1:.2}, y {y0:.2} -> {y1:.2} m (snow top {top:.2} m)", ball.len());
     assert!(finite);
-    assert!(y1 < y0 - 0.8, "block should fall");
-    assert!(y1 > top - 1.0, "block should land on the snow, not sink through it");
+    assert!(x1 > x0 + 0.3, "ball should roll downhill");
+    assert!(y1 < y0 - 0.3, "ball should descend");
+    assert!(y1 > t.height(x1, z) + total - 0.6, "ball should ride on the snow, not sink through it");
 }

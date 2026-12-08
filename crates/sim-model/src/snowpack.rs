@@ -126,12 +126,12 @@ impl LayerKind {
     pub fn color(self) -> [u8; 3] {
         match self {
             LayerKind::OldBase => [190, 200, 222],
-            LayerKind::WeakLayer => [214, 128, 196],
+            LayerKind::WeakLayer => [40, 190, 200],
             LayerKind::SettledSnow => [236, 239, 245],
             LayerKind::FreshSnow => [252, 253, 255],
             LayerKind::WindSlab => [208, 224, 246],
             LayerKind::IceCrust => [140, 196, 236],
-            LayerKind::DepthHoar => [168, 126, 214],
+            LayerKind::DepthHoar => [60, 120, 215],
         }
     }
 

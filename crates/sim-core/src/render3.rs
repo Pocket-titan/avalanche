@@ -171,15 +171,18 @@ struct ViewUniforms3 {
     light_up_s: [f32; 3],
     depth_sigma: f32,
     light_depth_s: [f32; 3],
-    powder_speed: f32,
+    _pad0: f32,
     light_center: [f32; 3],
     res_x: f32,
     terrain: GpuTerrain3,
     domain: [f32; 3],
     res_y: f32,
+    /// Sunlight colour × intensity (linear RGB).
+    sun: [f32; 3],
+    _pad1: f32,
 }
 
-const _: () = assert!(size_of::<ViewUniforms3>() == 256);
+const _: () = assert!(size_of::<ViewUniforms3>() == 272);
 
 const SHADOW_SIZE: u32 = 2048;
 /// Words before the lists in the visible-particle buffer: two DrawIndirectArgs.
@@ -195,11 +198,6 @@ fn snow_size(size: [u32; 2]) -> [u32; 2] {
     let scale = (SNOW_PIXELS / pixels).sqrt().clamp(0.5, 1.0);
     size.map(|s| ((s as f32 * scale).ceil() as u32).max(1))
 }
-/// Speed above which broken-up snow emits powder (m/s). Powder clouds come from fast,
-/// disintegrated snow; below a few m/s the flow is a dense, visible granular avalanche.
-pub const POWDER_SPEED: f32 = 4.0;
-/// Every n-th particle emits powder; must match POWDER_STRIDE in render3d.wgsl.
-const POWDER_STRIDE: u32 = 8;
 const EYE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Clear value of the eye-depth targets: "no snow here" (matches NO_SNOW in the shader).
@@ -243,16 +241,15 @@ pub struct Renderer3 {
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
-    powder: wgpu::RenderPipeline,
     targets: Option<Targets>,
     pub color_mode: crate::ColorMode,
     time: f32,
-    /// Draw the powder cloud this frame (set in `prepare`).
-    powder_active: bool,
     /// Sun azimuth (degrees; 0 = from the downslope end (+x), 90 = from the +z side).
     pub sun_azimuth: f32,
     /// Sun elevation above the horizon (degrees).
     pub sun_elevation: f32,
+    /// Sunlight brightness multiplier (1 = default).
+    pub sun_intensity: f32,
 }
 
 fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -500,16 +497,11 @@ impl Renderer3 {
                 cache: None,
             })
         };
-        use wgpu::CompareFunction::{Always, Less, LessEqual};
+        use wgpu::CompareFunction::{Always, Less};
         let screen = [Some(wgpu::ColorTargetState::from(format))];
         let eye = [Some(wgpu::ColorTargetState::from(EYE_DEPTH_FORMAT))];
         let shadow_depth = Some((DEPTH_FORMAT, true, Less));
         let main_depth = Some((DEPTH_FORMAT, true, Less));
-        let powder_target = [Some(wgpu::ColorTargetState {
-            format,
-            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
         let particle_targets =
             [Some(wgpu::ColorTargetState::from(EYE_DEPTH_FORMAT)), Some(wgpu::ColorTargetState::from(ALBEDO_FORMAT))];
 
@@ -607,16 +599,6 @@ impl Renderer3 {
                     depth: None,
                 },
             ),
-            powder: build(
-                &layout_main,
-                PipelineSpec {
-                    label: "powder",
-                    vs: "powder_vs",
-                    fs: Some("powder_fs"),
-                    targets: &powder_target,
-                    depth: Some((DEPTH_FORMAT, false, LessEqual)),
-                },
-            ),
             uniforms,
             group0,
             group_shadow,
@@ -625,11 +607,11 @@ impl Renderer3 {
             targets: None,
             color_mode: crate::ColorMode::default(),
             time: 0.0,
-            powder_active: false,
             // Default: onto the slope face from downslope and across, ~41° above a 42° slope
             // (from uphill it grazed the slope at ~14° and every bump cast a long shadow).
             sun_azimuth: 80.0,
             sun_elevation: 53.0,
+            sun_intensity: 1.0,
         }
     }
 
@@ -683,18 +665,29 @@ impl Renderer3 {
         [el.cos() * az.cos(), el.sin(), el.cos() * az.sin()]
     }
 
-    /// Upload per-frame uniforms. `powder`: whether anything moves fast enough to emit powder.
-    pub fn prepare(
-        &mut self,
-        queue: &wgpu::Queue,
-        size: [u32; 2],
-        cam: &Camera3,
-        solver: &Solver3,
-        dt: f32,
-        powder: bool,
-    ) {
+    /// Sunlight colour and brightness (linear RGB) for the current elevation and intensity. A low
+    /// sun shines through more air, which scatters blue away: warm golden light near the horizon,
+    /// dimmer too, and near-white light from high up.
+    pub fn sun_light(&self) -> [f32; 3] {
+        // (elevation °, colour, brightness)
+        const TABLE: [(f32, [f32; 3], f32); 5] = [
+            (2.0, [1.0, 0.48, 0.25], 0.55),
+            (8.0, [1.0, 0.66, 0.42], 0.75),
+            (18.0, [1.0, 0.82, 0.64], 0.92),
+            (35.0, [1.0, 0.92, 0.82], 1.0),
+            (60.0, [1.0, 0.96, 0.90], 1.0),
+        ];
+        let el = self.sun_elevation.clamp(TABLE[0].0, TABLE[4].0);
+        let i = TABLE.windows(2).position(|w| el <= w[1].0).unwrap_or(3);
+        let (a, b) = (TABLE[i], TABLE[i + 1]);
+        let t = (el - a.0) / (b.0 - a.0);
+        let k = (a.2 + (b.2 - a.2) * t) * self.sun_intensity;
+        [0, 1, 2].map(|c| (a.1[c] + (b.1[c] - a.1[c]) * t) * k)
+    }
+
+    /// Upload per-frame uniforms.
+    pub fn prepare(&mut self, queue: &wgpu::Queue, size: [u32; 2], cam: &Camera3, solver: &Solver3, dt: f32) {
         self.time += dt;
-        self.powder_active = powder;
         let scene = &solver.scene;
         let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
         let (right, up, eye) = cam.basis();
@@ -730,12 +723,14 @@ impl Renderer3 {
             // Smooths particle-scale bumps but stops at fracture steps (crown, block edges).
             depth_sigma: 0.2,
             light_depth_s: scale(light, 1.0 / (2.0 * light_r)),
-            powder_speed: POWDER_SPEED,
+            _pad0: 0.0,
             light_center: [0.5 * d[0], 0.5 * d[1], 0.5 * d[2]],
             res_x: snow_size(size)[0] as f32,
             terrain: (&scene.terrain).into(),
             domain: d,
             res_y: snow_size(size)[1] as f32,
+            sun: self.sun_light(),
+            _pad1: 0.0,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
     }
@@ -880,20 +875,6 @@ impl Renderer3 {
             pass.set_bind_group(2, &t.group_composite, &[]);
             pass.set_pipeline(&self.composite);
             pass.draw(0..3, 0..1);
-        }
-        // 8. Powder cloud (skipped when nothing is moving fast).
-        if self.powder_active && n >= POWDER_STRIDE {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("powder3"),
-                color_attachments: &[color(target, wgpu::LoadOp::Load)],
-                depth_stencil_attachment: depth(&t.depth, wgpu::LoadOp::Load),
-                timestamp_writes: ts!("powder"),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.group0, &[]);
-            pass.set_bind_group(1, &self.group_shadow, &[]);
-            pass.set_pipeline(&self.powder);
-            pass.draw(0..6, 0..n / POWDER_STRIDE);
         }
     }
 }

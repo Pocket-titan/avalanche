@@ -269,13 +269,13 @@ impl Simulator {
         self.inner.brush.weak_only = on;
     }
 
-    /// Pointer tool: 0 = saw, 1 = skier, 2 = explosive, 3 = cornice (all but the saw are 3D only).
+    /// Pointer tool: 0 = saw, 1 = skier, 2 = explosive, 3 = snowball (all but the saw are 3D only).
     #[wasm_bindgen(js_name = setTool)]
     pub fn set_tool(&mut self, tool: u32) {
         self.inner.tool = match tool {
             1 => sim_core::Tool::Skier,
             2 => sim_core::Tool::Explosive,
-            3 => sim_core::Tool::Cornice,
+            3 => sim_core::Tool::Snowball,
             _ => sim_core::Tool::Saw,
         };
     }
@@ -334,6 +334,12 @@ impl Simulator {
     #[wasm_bindgen(js_name = setSun)]
     pub fn set_sun(&mut self, azimuth_deg: f32, elevation_deg: f32) {
         self.inner.set_sun(azimuth_deg, elevation_deg.clamp(2.0, 90.0));
+    }
+
+    /// Sunlight brightness (1 = default).
+    #[wasm_bindgen(js_name = setSunIntensity)]
+    pub fn set_sun_intensity(&mut self, intensity: f32) {
+        self.inner.set_sun_intensity(intensity.clamp(0.0, 3.0));
     }
 
     /// Zoom the 3D camera (factor < 1 zooms in).

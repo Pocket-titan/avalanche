@@ -59,7 +59,7 @@
         <button data-tool="0" class="active" title="Drag to saw the snowpack">Saw</button>
         <button data-tool="1" title="Draw a route; a skier then skis it, carving a track">⛷ Skier</button>
         <button data-tool="2" title="Click to set off a charge">💥 Explosive</button>
-        <button data-tool="3" title="Click to drop a broken-off cornice block onto the slope">🧊 Cornice</button>
+        <button data-tool="3" title="Click to drop a sticky snowball that rolls down the slope">⚪ Snowball</button>
       </div>
       <label class="check">
         <input id="weak-only" type="checkbox" /> Weak layer only (saw test)
@@ -138,7 +138,11 @@
       </label>
       <label id="sun-el-row">
         <span class="row">Sun height <output id="sun-el-value"></output></span>
-        <input id="sun-el" type="range" min="5" max="85" step="1" value="53" />
+        <input id="sun-el" type="range" min="2" max="85" step="1" value="53" />
+      </label>
+      <label id="sun-intensity-row" title="Brightness of the sunlight. Its colour follows the sun's height: warm and golden near the horizon.">
+        <span class="row">Sun intensity <output id="sun-intensity-value"></output></span>
+        <input id="sun-intensity" type="range" min="0.2" max="2" step="0.05" value="1" />
       </label>
       <label>
         <span class="row">Colour</span>
@@ -222,7 +226,7 @@
           angular facets). "Weak" is always relative to the load on top: the same layer can be fine
           under 20&nbsp;cm of snow and dangerous under a metre-thick slab.</dd>
         <dt>Failure</dt>
-        <dd>A layer <i>fails</i> when the load (the slab's weight, a skier, a cornice) exceeds what
+        <dd>A layer <i>fails</i> when the load (the slab's weight, a skier, a falling cornice) exceeds what
           its bonds can carry. Bonds break, the layer collapses or shears, and a crack forms. If the
           damaged area is larger than a <b>critical length</b>, the crack keeps running by itself
           (<b>propagation</b>), which is what turns a local failure into an avalanche.</dd>
@@ -265,11 +269,11 @@
         its own. Avalanche forecasters and backcountry travellers therefore test the snowpack: they dig
         a pit, isolate columns of snow and load them in a controlled way, to see whether a weak layer
         fractures (<i>initiation</i>) and whether the fracture spreads (<i>propagation</i>).</p>
-      <p>A <i>cornice</i> is an overhang of wind-packed snow along a ridge, built by wind blowing over
-        the crest. Cornices break off when they grow too heavy or warm up, and the falling blocks hit
-        the slope below with a sudden, heavy load: a classic natural trigger, and one that explosive
-        control work sometimes imitates. The <b>Cornice</b> tool drops a block of about a tonne
-        (3 m wide) from 1.5 m above the snow.</p>
+      <p>Natural triggers include falling cornices (overhangs of wind-packed snow along a ridge
+        that break off) and <i>snowballs</i>: on warm days, clumps of moist snow fall from rocks or
+        trees and roll downhill, growing as they pick up snow (pinwheels or "roller balls"). The
+        <b>Snowball</b> tool drops a sticky, 1&nbsp;m snowball of about 200&nbsp;kg that rolls down
+        the slope.</p>
       <figure>
         <div class="video">
           <iframe src="https://www.youtube-nocookie.com/embed/HQfCb2MgkR0" title="Common snowpack tests"
@@ -336,7 +340,7 @@
         <li><b>Slope angle</b>: try the same cut at 28° and at 42°. On the gentle slope the crack can
           still spread, but the slab stays put.</li>
         <li><b>Snowpack</b>: pick a scenario or build your own layers. The top layer is always drawn
-          white; weak layers are pink or purple.</li>
+          white; weak layers are teal or blue.</li>
         <li><b>Colour → Damage</b> shows where snow has fractured (red) or been compacted (blue).</li>
       </ul>
       <p class="note">The physics is a research-grade snow model (material point method with a

@@ -1,6 +1,6 @@
 //! 3D GPU MLS-MPM solver. Same structure and API as the 2D `Solver`.
 
-use sim_model::three::{CORNICE_SLOT, Scene3, Terrain3};
+use sim_model::three::{SPAWN_SLOT, Scene3, Terrain3};
 use sim_model::{Controls, GRAVITY, Role, SnowMaterial};
 
 use crate::readback::ReadbackRing;
@@ -202,13 +202,14 @@ impl Impulse {
 struct SpawnParams {
     center: [f32; 3],
     start: u32,
-    half: [f32; 3],
+    omega: [f32; 3],
     count: u32,
     velocity: [f32; 3],
     material: u32,
     spacing: f32,
+    radius: f32,
     seed: u32,
-    _pad: [u32; 2],
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -320,7 +321,10 @@ impl Solver3 {
             bytemuck::cast_slice(if particles_init.is_empty() { &placeholder } else { &particles_init });
         let particles = init("particles3", particle_bytes, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let snapshot = init("particles3 snapshot", particle_bytes, U::COPY_SRC | U::COPY_DST);
-        let mats = materials_for(&scene.config.layers, &scene.config.materials(), GpuMaterial3::new);
+        let mut mats = materials_for(&scene.config.layers, &scene.config.materials(), GpuMaterial3::new);
+        // Snowballs: the material after the layers (Scene3::snowball_material), snow-white.
+        let ball = scene.config.snowball.regularized(scene.config.dx, sim_model::three::SOFTENING_REF_DX3);
+        mats.push(GpuMaterial3::new(&ball, Role::Slab, [245, 247, 250]));
         let materials = init("materials3", bytemuck::cast_slice(&mats), U::STORAGE);
         let hm_data: Vec<f32> = scene.terrain.heightmap.as_ref().map_or_else(|| vec![0.0], |h| h.heights.clone());
         let heightmap = init("heightmap", bytemuck::cast_slice(&hm_data), U::STORAGE);
@@ -400,7 +404,7 @@ impl Solver3 {
             bind_at(device, &cut_layout, &[(0, &cut_params), (1, &particles), (2, &segments), (15, &heightmap)]);
 
         let stats_params =
-            StatsParams { num_particles, moving_speed: MOVING_SPEED, reserve_start: scene.cornice_start(), _pad: 0 };
+            StatsParams { num_particles, moving_speed: MOVING_SPEED, reserve_start: scene.spawn_start(), _pad: 0 };
         let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM);
         let stats_buffer = empty("stats3", size_of::<GpuStats>() as u64, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let module = shader::module3(device, "stats3d.wgsl", include_str!("../shaders/stats3d.wgsl"));
@@ -575,36 +579,38 @@ impl Solver3 {
         self.stats_readback.copy_from(encoder, &self.stats_buffer);
     }
 
-    /// Drop a rounded block of snow (a broken-off cornice) centred at `center` with half-size
-    /// `half` (m), made of layer `material` and moving at `velocity`. Reuses the reserved
-    /// particle slots in turn; returns false when the scene has none (or the block is too big).
-    pub fn record_spawn(
+    /// Spawn a snowball of `radius` (m) centred at `center`, moving at `velocity` and spinning at
+    /// `omega` (rad/s; `n × v / radius` makes it roll without slipping on a surface with normal n).
+    /// It is made of the scene's snowball material, sampled twice as finely as the snowpack (up to
+    /// a 16³ lattice) so a 1 m ball is round. Reuses the reserved particle slots in turn; returns
+    /// false when the scene has none.
+    pub fn record_snowball(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         center: [f32; 3],
-        half: [f32; 3],
+        radius: f32,
         velocity: [f32; 3],
-        material: u32,
+        omega: [f32; 3],
     ) -> bool {
-        let slots = self.scene.config.cornice_slots;
-        let spacing = self.scene.config.dx / self.scene.config.ppc_axis as f32;
-        let cells: u32 = half.iter().map(|h| (2.0 * h / spacing).ceil() as u32).product();
-        if slots == 0 || cells > CORNICE_SLOT {
+        let slots = self.scene.config.spawn_slots;
+        if slots == 0 {
             return false;
         }
+        let spacing = (0.5 * self.scene.config.dx / self.scene.config.ppc_axis as f32).max(2.0 * radius / 16.0);
         let slot = self.next_slot.get();
         self.next_slot.set((slot + 1) % slots);
         let params = SpawnParams {
             center,
-            start: self.scene.cornice_start() + slot * CORNICE_SLOT,
-            half,
-            count: CORNICE_SLOT,
+            start: self.scene.spawn_start() + slot * SPAWN_SLOT,
+            omega,
+            count: SPAWN_SLOT,
             velocity,
-            material,
+            material: self.scene.snowball_material(),
             spacing,
+            radius,
             seed: slot,
-            _pad: [0; 2],
+            _pad: 0,
         };
         queue.write_buffer(&self.spawn_params, 0, bytemuck::bytes_of(&params));
         self.grid_stale.set(true);
@@ -612,7 +618,7 @@ impl Solver3 {
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("spawn3d"), timestamp_writes: None });
         pass.set_pipeline(&self.spawn);
         pass.set_bind_group(0, &self.spawn_group, &[]);
-        pass.dispatch_workgroups(CORNICE_SLOT.div_ceil(64), 1, 1);
+        pass.dispatch_workgroups(SPAWN_SLOT.div_ceil(64), 1, 1);
         true
     }
 

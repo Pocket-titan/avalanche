@@ -147,6 +147,11 @@ sim.stats();                     // fps, particle count, substeps, released mass
   (glints), good sky and sun lighting with shadows.
 - **Particle surface:** screen-space surface reconstruction (depth smoothing + normals), so it
   isn't rendered as dots.
+- **Render-only detail sprites: tried, no gain.** 4 smaller sprites per particle, placed by its
+  deformation gradient, with a narrower smoothing filter: lumpier ("cottage cheese"), crack edges
+  no crisper; with the normal filter width, no visible difference. Positions derived from one
+  particle add no information. Finer surface detail needs finer simulation (High quality) or
+  independently advected detail particles.
 - **Powder cloud:** removed. Sprite puffs read as a flat white haze that covered the whole slab,
   and fading in and out at a speed threshold looked wrong. A ray-marched density volume would be
   the way back, if ever. MPM doesn't model the suspension layer, so it would be visual only.

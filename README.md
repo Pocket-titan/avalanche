@@ -18,7 +18,7 @@ Avalanches come in [many shapes and forms](https://www.slf.ch/en/avalanches/aval
 
 ## Run
 
-Visit [https://jelmar.github.io/avalanche](https://jelmar.github.io/avalanche) to try the simulator.
+Visit [https://pocket-titan.github.io/avalanche](https://pocket-titan.github.io/avalanche) to try the simulator.
 
 ```sh
 cd web && npm install && npm run dev      # dev server

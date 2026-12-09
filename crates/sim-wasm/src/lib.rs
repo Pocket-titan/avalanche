@@ -76,6 +76,9 @@ pub struct Stats {
     /// Weak-layer area failed since the last trigger (m²).
     #[wasm_bindgen(js_name = fracturedArea)]
     pub fractured_area: f32,
+    /// The same as a fraction of the whole weak layer (0–1).
+    #[wasm_bindgen(js_name = fracturedFraction)]
+    pub fractured_fraction: f32,
     /// Triggers so far (changes when a new event starts) and the simulated time of the last (s).
     #[wasm_bindgen(js_name = triggerCount)]
     pub trigger_count: u32,
@@ -407,6 +410,7 @@ impl Simulator {
             released_mass: ev.released_mass,
             front_reach: ev.front_reach,
             fractured_area: ev.fractured_area,
+            fractured_fraction: ev.fractured_fraction,
             trigger_count,
             trigger_time,
         }

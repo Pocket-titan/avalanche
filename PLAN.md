@@ -530,6 +530,11 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       slab settling onto the collapsed layer moves ~6 t at < 1 m/s, hence the speed condition).
       Crack reach (distance of new weak-layer failure from the trigger) was tried and dropped:
       measured from the start of a saw stroke it mostly showed the stroke length.
+- [x] UI trim: the web UI is 3D only (the 2D cross-section stays in sim-core and the native
+      runner, `--2d`); no view-rotation buttons, sun sliders (fixed at -65°, 17°, 80%), gully
+      slider (fixed at 2.5, i.e. bowl 0.025 /m) or GPU pass breakdown. Plots trimmed to snow
+      mass, weak layer fractured (% of the whole weak layer, since the trigger) and speed; the
+      time axis now grows with every sample instead of in whole seconds.
 - [ ] Mobile/integrated GPU testing.
 
 ---

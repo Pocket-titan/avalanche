@@ -223,7 +223,7 @@ impl Default for Scene3Config {
             debris_friction_dyn_deg: 12.0,
             debris_weakening_rate: 0.5,
             snow_type: 0.0,
-            bowl: 0.01,
+            bowl: 0.025,
             roughness: 0.15,
             weak_variability: 0.3,
             variability_scale: 3.0,

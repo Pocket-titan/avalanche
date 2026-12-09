@@ -1,62 +1,69 @@
 # Avalanche Simulator
 
-Interactive, physically based snow avalanche simulation in the browser:
-MLS-MPM on the GPU (WebGPU) with Rust + `wgpu`, and a TypeScript UI. See [PLAN.md](PLAN.md).
+Interactive, physically based slab avalanche simulation in the browser. Cut the snowpack, set off
+a charge, send a skier or roll a snowball, and watch a crack run through the weak layer and the
+slab break away, slide and pile up. All of this runs on the GPU in real time.
 
-## Prerequisites
+![The simulator mid-release: a slab sliding down a 42° slope, with live statistics](docs/screenshot.jpg)
 
-- Rust (stable) with the wasm target: `rustup target add wasm32-unknown-unknown`
-- `wasm-bindgen` CLI matching the crate version: `cargo install wasm-bindgen-cli --version 0.2.130`
-- Node.js 20+
-- Optional: `wasm-opt` (binaryen), used by release builds when present
-- A WebGPU-capable browser (recent Chrome, Edge, Safari)
+## How it works
 
-## Controls
+- **Solver:** MLS-MPM (Moving Least Squares Material Point Method) [1] with APIC transfers [2].
+  Hundreds of thousands of particles carry the snow; a background grid computes forces and
+  contact each substep. It is written as WGSL compute shaders.
+- **Snow model:** the elastoplastic snow model of Gaume et al. [3]. It uses Hencky elasticity
+  and a cohesive Cam-clay yield surface that hardens under compaction. A damage variable lets
+  the weak layer collapse in compression, so cracks can spread as anticracks. Fully damaged snow
+  becomes granular debris, modelled as Drucker–Prager with rate-weakening friction.
+- **Validation:** the GPU solver is checked against a CPU reference solver. Crack propagation
+  is checked with propagation saw tests, and runout with AvaFrame [5].
+- **Rendering:** particle sprites are smoothed into a surface, then lit with soft shadows and
+  translucency, and cleaned up with temporal anti-aliasing. The look takes cues from [4].
+- **Terrain:** a synthetic slope, or real terrain picked on a slope-angle map. Elevation comes
+  from AWS Terrain Tiles.
 
-**Mode** switches between the 3D slope (default) and the 2D cross-section. In 3D: left-drag on
-the slope to cut (hold to cut deeper), right-drag (or shift-drag) to orbit, scroll to zoom.
-Drag on the snowpack to saw it; hold still to cut deeper. Tick **Weak layer only** to saw just
-the pink weak layer, like a Propagation Saw Test. Space = pause/play, R = reset to the settled
-snowpack. Sliders for slope, weak-layer strength, slab thickness, resolution and speed; colour by
-layer, speed, or damage/compaction. Native app: Space, R, and C (colour mode).
+## Tech stack
 
-## Run
-
-```sh
-# Web (dev server, rebuilds wasm + reloads on .rs/.wgsl changes)
-cd web && npm install && npm run dev
-
-# Native window (same sim-core, Metal/Vulkan/DX12); add -- --2d for the cross-section
-cargo run -p sim-native --release
-
-# Tests (includes GPU-vs-CPU solver comparison; skipped if no GPU is available)
-cargo test --workspace --release
-
-# Headless solver benchmark
-cargo run -p sim-native --release -- --bench
-
-# Headless propagation saw test sweep: weak-layer p0 (kPa) and slope (deg); --pst3 for 3D
-cargo run -p sim-native --release -- --pst 12 38
-cargo run -p sim-native --release -- --pst3 15 42
-
-# 3D benchmark
-cargo run -p sim-native --release -- --bench3
-
-# Stress state of each layer after settling, relative to its yield surface
-cargo run -p sim-native --release -- --diag 12
-
-# Production web build -> web/dist
-cd web && npm run build
-```
-
-## Layout
+Rust · [wgpu](https://wgpu.rs) (WebGPU in the browser; Metal / Vulkan / DX12 natively) · WGSL ·
+wasm-bindgen · TypeScript + Vite. The UI has no other runtime dependencies.
 
 | Path | What |
 |---|---|
-| `crates/sim-model` | Terrain, materials, scene setup, time step (pure Rust, shared) |
-| `crates/sim-core` | GPU setup, solver (WGSL in `shaders/`), rendering, GPU timing |
-| `crates/sim-ref` | CPU reference solver for validating the GPU solver |
-| `crates/sim-native` | Native winit runner |
-| `crates/sim-wasm` | wasm-bindgen API used by the web UI |
+| `crates/sim-model` | Terrain, snowpack, materials, scene setup |
+| `crates/sim-core` | GPU solver (`shaders/`), rendering, statistics |
+| `crates/sim-ref` | CPU reference solver, for testing the GPU solver |
+| `crates/sim-wasm` | Browser API (wasm-bindgen) |
+| `crates/sim-native` | Native window plus headless tests and benchmarks |
 | `web/` | Vite + TypeScript UI |
-| `scripts/build-wasm.sh` | Builds sim-wasm and generates JS bindings into `web/src/wasm` |
+
+## Run
+
+Requires Rust with `wasm32-unknown-unknown`, `wasm-bindgen-cli` 0.2.130, Node.js 20+ and a
+WebGPU browser (recent Chrome, Edge or Safari).
+
+```sh
+cd web && npm install && npm run dev      # dev server
+cd web && npm run build                   # production build -> web/dist
+cargo run -p sim-native --release         # native window
+cargo test --workspace --release          # tests (GPU tests skip without a GPU)
+```
+
+Design notes, calibration and validation results are in [PLAN.md](PLAN.md).
+
+## References
+
+1. Hu, Y., Fang, Y., Ge, Z., Qu, Z., Zhu, Y., Pradhana, A., Jiang, C. (2018). A moving least
+   squares material point method with displacement discontinuity and two-way rigid body
+   coupling. *ACM Transactions on Graphics* 37(4) (SIGGRAPH).
+2. Jiang, C., Schroeder, C., Selle, A., Teran, J., Stomakhin, A. (2015). The affine
+   particle-in-cell method. *ACM Transactions on Graphics* 34(4) (SIGGRAPH).
+3. Gaume, J., Gast, T., Teran, J., van Herwijnen, A., Jiang, C. (2018). Dynamic anticrack
+   propagation in snow. *Nature Communications* 9, 3047.
+   [doi:10.1038/s41467-018-05181-w](https://doi.org/10.1038/s41467-018-05181-w)
+4. Stomakhin, A., Schroeder, C., Chai, L., Teran, J., Selle, A. (2013). A material point method
+   for snow simulation. *ACM Transactions on Graphics* 32(4) (SIGGRAPH).
+5. AvaFrame: open-source avalanche simulation framework. <https://avaframe.org>
+
+## License
+
+MIT

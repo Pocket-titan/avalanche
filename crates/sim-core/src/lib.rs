@@ -402,8 +402,9 @@ pub struct EventStats {
     pub released_mass: f32,
     /// Leading edge of the moving snow downhill of the trigger point, along its fall line (m).
     pub front_reach: f32,
-    /// Weak-layer area failed since the trigger (m²).
+    /// Weak-layer area failed since the trigger (m²), and as a fraction of the whole weak layer.
     pub fractured_area: f32,
+    pub fractured_fraction: f32,
 }
 
 /// Below this speed everywhere (m/s) the snowpack counts as quiet.
@@ -1141,6 +1142,9 @@ impl Simulator {
             released_mass: f.released_mass,
             front_reach,
             fractured_area: self.fractured_area(),
+            fractured_fraction: self.world.solver().stats().map_or(0.0, |s| {
+                s.weak_failed.saturating_sub(self.event.weak_at_trigger) as f32 / s.weak_alive.max(1) as f32
+            }),
         })
     }
 

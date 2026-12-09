@@ -72,7 +72,6 @@ button:hover { background: rgba(255, 255, 255, 0.14); }
 #settle-fill { height: 100%; width: 0; background: #8fb6ff; }
 
 label[hidden] { display: none; }
-.breakdown { grid-column: 1 / -1; text-align: left; color: #7f8ea3; font-size: 11px; }
 
 button.icon { flex: 0 0 32px; font-weight: 700; }
 button.small { font-size: 12px; padding: 3px 8px; flex: none; }
@@ -158,11 +157,9 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 /* ---- Mobile ---- */
 .mobile-only { display: none; }
 #plots { bottom: 12px; left: 12px; width: 260px; max-height: calc(100vh - 336px); overflow-y: auto; }
-.plots-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.plots-csv { flex: none; font-size: 11px; padding: 1px 6px; }
 #plots-title { cursor: pointer; }
 .plots-sub { font-weight: 400; color: #8c9bb0; font-size: 11px; }
-#plots.collapsed .plots-body, #plots.collapsed .plots-csv { display: none; }
+#plots.collapsed .plots-body { display: none; }
 #plots.collapsed .plots-sub { display: none; }
 #plots.collapsed .title { margin: 0; }
 #plots.collapsed .title::after { content: " ▸"; color: #8c9bb0; }
@@ -173,7 +170,7 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 .plot-value { font-variant-numeric: tabular-nums; }
 .plot-legend { flex-basis: 100%; display: flex; gap: 10px; font-size: 11px; color: #8c9bb0; }
 .plot-legend i { display: inline-block; width: 10px; height: 2px; border-radius: 1px; margin: 0 4px 3px 0; vertical-align: middle; }
-.plot canvas { display: block; width: 100%; height: 42px; touch-action: none; }
+.plot canvas { display: block; width: 100%; height: 52px; touch-action: none; }
 #stats-title { cursor: pointer; }
 #stats.collapsed dl { display: none; }
 #stats.collapsed .title { margin: 0; }

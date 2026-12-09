@@ -1,16 +1,15 @@
 /**
  * Statistics plots: what the snowpack did since the last trigger, as small time-series charts
- * (kinetic energy, snow mass, fractured weak layer, front, speed). Plain canvas, no dependencies.
+ * (snow mass, fractured weak layer, speed). Plain canvas, no dependencies.
  */
 
 export interface Sample {
   /** Simulated seconds since the trigger. */
   t: number;
-  kinetic: number; // J
   moving: number; // kg
   released: number; // kg
-  area: number; // m², weak layer fractured
-  front: number; // m downhill of the trigger
+  fractured: number; // fraction of the weak layer (0–1)
+  front: number; // m downhill of the trigger (not plotted: the status reports its maximum)
   vmax: number; // m/s
   vmean: number; // m/s, rms speed of the moving snow
 }
@@ -38,7 +37,6 @@ const AXIS_TEXT = "#8c9bb0";
 const CROSSHAIR = "rgba(255, 255, 255, 0.35)";
 
 const CHARTS: ChartDef[] = [
-  { title: "Kinetic energy", unit: "kJ", scale: 1e-3, digits: 1, minMax: 1, series: [{ name: "energy", key: "kinetic", color: 0 }] },
   {
     title: "Snow mass",
     unit: "t",
@@ -50,8 +48,14 @@ const CHARTS: ChartDef[] = [
       { name: "released", key: "released", color: 1 },
     ],
   },
-  { title: "Weak layer fractured", unit: "m²", scale: 1, digits: 1, minMax: 1, series: [{ name: "area", key: "area", color: 0 }] },
-  { title: "Front distance", unit: "m", scale: 1, digits: 1, minMax: 5, series: [{ name: "front", key: "front", color: 0 }] },
+  {
+    title: "Weak layer fractured",
+    unit: "%",
+    scale: 100,
+    digits: 1,
+    minMax: 100,
+    series: [{ name: "fractured", key: "fractured", color: 0 }],
+  },
   {
     title: "Speed",
     unit: "m/s",
@@ -64,6 +68,11 @@ const CHARTS: ChartDef[] = [
     ],
   },
 ];
+
+/** Plot area insets within each canvas (CSS px): room for the y labels and the x labels. */
+const PAD = { l: 30, r: 4, t: 4, b: 14 };
+/** Shortest time axis (s); after that it grows continuously with the data. */
+const MIN_SPAN = 5;
 /** Keep at most this many samples per event (older ones are thinned out). */
 const MAX_SAMPLES = 1200;
 /** Sample every this many simulated seconds. */
@@ -127,7 +136,6 @@ export class Plots {
         this.dirty = true;
       });
     }
-    root.querySelector(".plots-csv")?.addEventListener("click", () => this.download());
   }
 
   /** Feed the latest statistics (call every frame; samples by simulated time). */
@@ -152,14 +160,16 @@ export class Plots {
   }
 
   private hover(canvas: HTMLCanvasElement, x: number) {
-    const w = canvas.clientWidth;
-    this.hoverT = (Math.max(0, Math.min(x, w)) / w) * this.tMax();
+    const w = canvas.clientWidth - PAD.l - PAD.r;
+    this.hoverT = (Math.max(0, Math.min(x - PAD.l, w)) / w) * this.tMax();
     this.dirty = true;
   }
 
   private tMax() {
     const last = this.samples[this.samples.length - 1];
-    return Math.max(5, last ? Math.ceil(last.t) : 0);
+    // Grows with every sample (every 0.05 s of simulated time), so the axis rescales smoothly
+    // instead of jumping a whole second at a time.
+    return Math.max(MIN_SPAN, last ? last.t : 0);
   }
 
   private at(t: number): Sample | undefined {
@@ -197,7 +207,7 @@ export class Plots {
     const g = canvas.getContext("2d")!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, cw, ch);
-    const pad = { l: 30, r: 4, t: 4, b: 14 };
+    const pad = PAD;
     const w = cw - pad.l - pad.r;
     const h = ch - pad.t - pad.b;
     let vMax = 0;
@@ -225,7 +235,7 @@ export class Plots {
     g.textAlign = "left";
     g.fillText("0 s", pad.l, ch - 2);
     g.textAlign = "right";
-    g.fillText(`${tMax} s`, pad.l + w, ch - 2);
+    g.fillText(`${tMax.toFixed(0)} s`, pad.l + w, ch - 2);
 
     // Lines: 2 px, round joins.
     g.lineWidth = 2;
@@ -266,18 +276,5 @@ export class Plots {
         }
       }
     }
-  }
-
-  /** The current event's samples as CSV (the table view). */
-  private download() {
-    const keys: (keyof Sample)[] = ["t", "kinetic", "moving", "released", "area", "front", "vmax", "vmean"];
-    const head = "t_s,kinetic_J,moving_kg,released_kg,fractured_area_m2,front_m,max_speed_ms,rms_speed_moving_ms";
-    const rows = this.samples.map((s) => keys.map((k) => (s[k] as number).toFixed(3)).join(","));
-    const blob = new Blob([[head, ...rows].join("\n") + "\n"], { type: "text/csv" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "avalanche-stats.csv";
-    a.click();
-    URL.revokeObjectURL(a.href);
   }
 }

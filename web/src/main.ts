@@ -246,10 +246,6 @@ async function main() {
       togglePause();
     } else if (e.key === "r") {
       sim.reset();
-    } else if (e.key === "q") {
-      sim.rotateView(-1);
-    } else if (e.key === "e") {
-      sim.rotateView(1);
     }
   });
 
@@ -262,43 +258,23 @@ async function main() {
   bindRange("slope", (v) => `${v.toFixed(1)}°`, (v) => sim.setSlopeDeg(v), 150);
   bindRange("weak", (v) => `${v.toFixed(1)} kPa`, (v) => sim.setWeakStrength(v), 150);
   bindRange("speed", (v) => `${v.toFixed(2)}×`, (v) => sim.setTimeScale(v));
-  const QUALITY: Record<number, [string, number, boolean][]> = {
-    2: [
-      ["Medium (dx 0.10 m)", 0.1, true],
-      ["High (dx 0.07 m)", 0.07, false],
-      ["Ultra (dx 0.05 m)", 0.05, false],
-    ],
-    3: [
-      ["Low (dx 0.35 m)", 0.35, false],
-      ["Medium (dx 0.25 m)", 0.25, true],
-      ["High (dx 0.20 m)", 0.2, false],
-    ],
-  };
+  const QUALITY: [string, number, boolean][] = [
+    ["Low (dx 0.35 m)", 0.35, false],
+    ["Medium (dx 0.25 m)", 0.25, true],
+    ["High (dx 0.20 m)", 0.2, false],
+  ];
   const quality = $<HTMLSelectElement>("quality");
-  const fillQuality = (dim: number) => {
-    quality.replaceChildren(
-      ...QUALITY[dim].map(([label, dx, selected], i) => {
-        // Phones: Low by default; their GPUs can't run Medium anywhere near real time.
-        const pick = coarse && dim === 3 ? i === 0 : selected;
-        return new Option(label, String(dx), pick, pick);
-      }),
-    );
-  };
+  quality.replaceChildren(
+    ...QUALITY.map(([label, dx, selected], i) => {
+      // Phones: Low by default; their GPUs can't run Medium anywhere near real time.
+      const pick = coarse ? i === 0 : selected;
+      return new Option(label, String(dx), pick, pick);
+    }),
+  );
   quality.addEventListener("change", () => sim.setCellSize(Number(quality.value)));
   const snowType = (v: number) =>
     v <= -0.65 ? "dry powder" : v < -0.15 ? "dry" : v <= 0.15 ? "normal" : v < 0.65 ? "moist" : "wet, sticky";
   bindRange("snow-type", snowType, (v) => sim.setSnowType(v), 150);
-  bindRange("bowl", (v) => (v === 0 ? "flat" : `${(v * 100).toFixed(1)}`), (v) => sim.setBowl(v), 150);
-  // Each mode has its own calibrated defaults (see PLAN.md); load them on switch.
-  const DEFAULTS: Record<number, { slope: number }> = {
-    2: { slope: 38 },
-    3: { slope: 42 },
-  };
-  const setSlider = (id: string, v: number) => {
-    const input = $<HTMLInputElement>(id);
-    input.value = String(v);
-    input.dispatchEvent(new Event("input"));
-  };
   const layers = new LayerEditor(
     sim,
     $("layers"),
@@ -322,33 +298,19 @@ async function main() {
     help.showModal();
   }
 
-  const dimension = $<HTMLSelectElement>("dimension");
-  const applyDimension = () => {
-    const dim = Number(dimension.value);
-    sim.setDimension(dim);
-    setSlider("slope", DEFAULTS[dim].slope);
-    layers.loadScenario(0);
-    fillQuality(dim);
-    if (coarse && dim === 3) sim.setCellSize(Number(quality.value));
-    for (const id of ["snow-type-row", "bowl-row", "sun-az-row", "sun-el-row", "sun-intensity-row", "view-buttons", "tools", "terrain-section", "terrain-controls"])
-      $(id).hidden = dim !== 3;
-    if (dim !== 3) setTool(0);
-    $("saw-hint").textContent =
-      dim === 3
-        ? coarse
-          ? "Drag on the slope to cut; hold to cut deeper. Two fingers: orbit, pinch to zoom."
-          : "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom."
-        : "Drag to cut. Hold still to cut wider.";
-  };
-  dimension.addEventListener("change", applyDimension);
-  applyDimension();
+  // Always the 3D slope (the simulator was created in 3D).
+  layers.loadScenario(0);
+  if (coarse) sim.setCellSize(Number(quality.value));
+  $("saw-hint").textContent = coarse
+    ? "Drag on the slope to cut; hold to cut deeper. Two fingers: orbit, pinch to zoom."
+    : "Drag on the slope to cut; hold to cut deeper. Right-drag to orbit, scroll to zoom.";
   // Real terrain (3D).
   const terrainSource = $<HTMLSelectElement>("terrain-source");
   PRESETS.forEach((p, i) => terrainSource.add(new Option(p.name, String(i))));
   terrainSource.add(new Option("Custom coordinates…", "custom"));
   const terrainStatus = $("terrain-status");
   const setRealTerrainUi = (real: boolean) => {
-    for (const id of ["slope", "bowl"]) $<HTMLInputElement>(id).disabled = real;
+    $<HTMLInputElement>("slope").disabled = real;
     $("terrain-area-row").hidden = !real && terrainSource.value === "synthetic";
     $("terrain-load").hidden = terrainSource.value === "synthetic";
     $("terrain-custom").hidden = terrainSource.value !== "custom";
@@ -457,15 +419,6 @@ async function main() {
   const routeEl = document.querySelector<SVGPolylineElement>("#skier-route polyline")!;
   let routeKey = "";
 
-  // View rotation and sun.
-  $("rot-left").addEventListener("click", () => sim.rotateView(-1));
-  $("rot-right").addEventListener("click", () => sim.rotateView(1));
-  $("rot-reset").addEventListener("click", () => sim.resetView());
-  const applySun = () =>
-    sim.setSun(Number($<HTMLInputElement>("sun-az").value), Number($<HTMLInputElement>("sun-el").value));
-  bindRange("sun-az", (v) => `${v.toFixed(0)}°`, applySun);
-  bindRange("sun-el", (v) => `${v.toFixed(0)}°`, applySun);
-  bindRange("sun-intensity", (v) => `${Math.round(v * 100)}%`, (v) => sim.setSunIntensity(v));
   const colorMode = $<HTMLSelectElement>("color-mode");
   colorMode.addEventListener("change", () => sim.setColorMode(Number(colorMode.value)));
 
@@ -478,7 +431,6 @@ async function main() {
   ];
   const el = Object.fromEntries(ids.map((id) => [id, $(id)]));
   const statusEl = $("status");
-  const breakdownEl = $("gpu-breakdown");
   const statusTitle = $("status-title");
   const statusDetail = $("status-detail");
   const settleBar = $("settle-bar");
@@ -497,14 +449,12 @@ async function main() {
     cpuMs.push(performance.now() - t0);
 
     const s = sim.stats();
-    plotsEl.hidden = s.dim !== 3;
-    if (s.dim === 3 && s.status !== 0) {
+    if (s.status !== 0) {
       plots.push(s.triggerCount, {
         t: s.simTime - s.triggerTime,
-        kinetic: s.kinetic,
         moving: s.movingMass,
         released: s.releasedMass,
-        area: s.fracturedArea,
+        fractured: s.fracturedFraction,
         front: s.frontReach,
         vmax: s.maxSpeed,
         vmean: s.movingSpeed,
@@ -539,11 +489,9 @@ async function main() {
       el["fps"].textContent = (1000 / frameMs.mean).toFixed(0);
       el["gpu-ms"].textContent = Number.isNaN(s.gpuMs) ? "n/a" : `${s.gpuMs.toFixed(2)} ms`;
       el["cpu-ms"].textContent = `${cpuMs.mean.toFixed(2)} ms`;
-      breakdownEl.textContent = sim.gpuBreakdown();
       el["particles"].textContent = s.particles.toLocaleString();
       el["grid"].textContent = s.gridD > 1 ? `${s.gridW}×${s.gridH}×${s.gridD}` : `${s.gridW}×${s.gridH}`;
-      el["cut-depth"].textContent =
-        s.dim === 2 ? "–" : Number.isFinite(s.brushDepth) ? `${s.brushDepth.toFixed(2)} m` : "weak layer";
+      el["cut-depth"].textContent = Number.isFinite(s.brushDepth) ? `${s.brushDepth.toFixed(2)} m` : "weak layer";
       el["substeps"].textContent = `${s.substeps} × ${s.dtMs.toFixed(2)} ms`;
       el["substeps"].classList.toggle("warn", s.throttled);
       el["substeps"].title = s.throttled ? "Substep cap reached: running slower than real time" : "";
@@ -557,23 +505,17 @@ async function main() {
       const st = STATUS[s.status] ?? STATUS[1];
       statusTitle.textContent = st.title;
       const tonnes = (kg: number) => `${(kg / 1000).toFixed(kg < 10000 ? 1 : 0)} t`;
-      const area = `${s.fracturedArea.toFixed(s.fracturedArea < 10 ? 1 : 0)} m²`;
+      const fractured = pct(s.fracturedFraction);
       statusDetail.textContent =
-        s.dim !== 3
-          ? s.status === 3 || s.status === 4
-            ? `${pct(s.slabMoving)} of the slab moving · ${s.maxSpeed.toFixed(1)} m/s`
-            : s.status === 2 || s.status === 5
-              ? `${pct(s.weakFailed)} of the weak layer failed`
-              : st.detail
-          : s.status === 2
-            ? `${area} of weak layer fractured so far`
-            : s.status === 3
-              ? `${tonnes(s.movingMass)} of snow moving · up to ${s.maxSpeed.toFixed(1)} m/s`
-              : s.status === 4
-                ? `${tonnes(s.releasedMass)} released · front ran ${plots.maxFront.toFixed(0)} m downhill`
-                : s.status === 5
-                  ? `${area} collapsed ("whumpf"), but the slab held`
-                  : st.detail;
+        s.status === 2
+          ? `${fractured} of the weak layer fractured so far`
+          : s.status === 3
+            ? `${tonnes(s.movingMass)} of snow moving · up to ${s.maxSpeed.toFixed(1)} m/s`
+            : s.status === 4
+              ? `${tonnes(s.releasedMass)} released · front ran ${plots.maxFront.toFixed(0)} m downhill`
+              : s.status === 5
+                ? `${fractured} of the weak layer collapsed ("whumpf"), but the slab held`
+                : st.detail;
       statusEl.className = `panel ${st.cls}`;
       settleBar.hidden = s.status !== 0;
       settleFill.style.width = `${(100 * s.settleProgress).toFixed(0)}%`;

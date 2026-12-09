@@ -19,10 +19,7 @@
     </div>
 
     <aside class="panel" id="plots" aria-label="Statistics since the last trigger">
-      <div class="plots-head">
-        <div class="title" id="plots-title">Statistics <span class="plots-sub">since the last trigger</span></div>
-        <button type="button" class="plots-csv" title="Download this event's statistics as CSV">CSV</button>
-      </div>
+      <div class="title" id="plots-title">Statistics <span class="plots-sub">since the last trigger</span></div>
       <div class="plots-body"></div>
     </aside>
 
@@ -31,7 +28,6 @@
       <dl>
         <dt>FPS</dt><dd id="fps">–</dd>
         <dt>GPU</dt><dd id="gpu-ms">–</dd>
-        <dd id="gpu-breakdown" class="breakdown"></dd>
         <dt>CPU</dt><dd id="cpu-ms">–</dd>
         <dt>Particles</dt><dd id="particles">–</dd>
         <dt>Grid</dt><dd id="grid">–</dd>
@@ -53,14 +49,6 @@
         <button id="reset" title="R">Reset</button>
         <button id="help" class="icon" title="How avalanches work">?</button>
       </div>
-
-      <label>
-        <span class="row">Mode</span>
-        <select id="dimension">
-          <option value="3" selected>3D slope</option>
-          <option value="2">2D cross-section</option>
-        </select>
-      </label>
 
       <div class="section keep">Trigger</div>
       <div class="buttons segmented keep" id="tools">
@@ -125,33 +113,12 @@
         <span class="row">Snow type <output id="snow-type-value"></output></span>
         <input id="snow-type" type="range" min="-1" max="1" step="0.05" value="0" />
       </label>
-      <label id="bowl-row">
-        <span class="row">Gully <output id="bowl-value"></output></span>
-        <input id="bowl" type="range" min="0" max="0.05" step="0.0025" value="0.01" />
-      </label>
       <label>
         <span class="row">Resolution</span>
         <select id="quality"></select>
       </label>
 
       <div class="section">View</div>
-      <div class="buttons" id="view-buttons">
-        <button id="rot-left" title="Rotate 90° left (Q)">⟲ 90°</button>
-        <button id="rot-reset" title="Reset view">Reset view</button>
-        <button id="rot-right" title="Rotate 90° right (E)">90° ⟳</button>
-      </div>
-      <label id="sun-az-row">
-        <span class="row">Sun direction <output id="sun-az-value"></output></span>
-        <input id="sun-az" type="range" min="-180" max="180" step="1" value="-65" />
-      </label>
-      <label id="sun-el-row">
-        <span class="row">Sun height <output id="sun-el-value"></output></span>
-        <input id="sun-el" type="range" min="2" max="85" step="1" value="17" />
-      </label>
-      <label id="sun-intensity-row" title="Brightness of the sunlight. Its colour follows the sun's height: warm and golden near the horizon.">
-        <span class="row">Sun intensity <output id="sun-intensity-value"></output></span>
-        <input id="sun-intensity" type="range" min="0.2" max="2" step="0.05" value="0.8" />
-      </label>
       <label>
         <span class="row">Colour</span>
         <select id="color-mode">

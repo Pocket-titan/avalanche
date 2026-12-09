@@ -297,6 +297,14 @@ async function main() {
   const help = $<HTMLDialogElement>("help-dialog");
   fillKindHelp($("help-kinds"));
   $("help").addEventListener("click", () => help.showModal());
+  // Click outside the dialog (on the backdrop) to close it. Clicks on the backdrop target the
+  // dialog itself, as does its padding, so check the position against the dialog's box.
+  help.addEventListener("click", (e) => {
+    if (e.target !== help) return;
+    const r = help.getBoundingClientRect();
+    const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    if (!inside) help.close();
+  });
   if (!localStorage.getItem("seen-help")) {
     localStorage.setItem("seen-help", "1");
     help.showModal();

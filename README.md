@@ -1,4 +1,6 @@
-# Avalanche Simulator
+<p align="center"><img src="docs/logo/logo.png" alt="Avalanche Simulator logo" width="128"></p>
+
+<h1 align="center">Avalanche Simulator</h1>
 
 Interactive, physically based slab avalanche simulation in the browser. Cut the snowpack, set off
 a charge, send a skier or roll a snowball, and watch a crack run through the weak layer and the
@@ -66,4 +68,4 @@ Design notes, calibration and validation results are in [PLAN.md](PLAN.md).
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

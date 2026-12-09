@@ -565,3 +565,10 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
   screen-space fluid rendering.
 - AvaFrame — open-source avalanche simulation framework (depth-averaged); runout comparison.
 - RAMMS (SLF) — operational avalanche dynamics software.
+
+### Launch prep (2026-12-09)
+- Holding the snowball tool drops a ball every 0.5 s. While the spot is still occupied by a ball
+  dropped < 1.2 s ago, the next one goes beside it across the slope (alternating sides) instead of
+  merging into it.
+- Logo (`docs/logo/avalanche3.png`, cleaned to `docs/logo/logo.png`), favicons in `web/public/`,
+  logo in the README, LICENSE file.

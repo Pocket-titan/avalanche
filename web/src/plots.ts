@@ -128,7 +128,7 @@ export class Plots {
       }
       const canvas = document.createElement("canvas");
       canvas.setAttribute("role", "img");
-      canvas.setAttribute("aria-label", `${def.title} over time since the last trigger`);
+      canvas.setAttribute("aria-label", `${def.title} over time`);
       fig.append(head, canvas);
       body.append(fig);
       this.charts.push({ def, canvas, value });

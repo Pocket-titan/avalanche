@@ -157,16 +157,40 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// Where to drop a repeat snowball near `at`: the pointer position itself, or the nearest spot
+/// across the slope (alternating sides) that is clear of the balls dropped recently. Holding still
+/// thus lays a row of balls instead of piling them into one blob. None if the slope is full.
+fn free_ball_spot(scene: &Scene3, at: [f32; 3], recent: &[([f32; 3], f32)]) -> Option<[f32; 3]> {
+    let gap = 2.2 * SNOWBALL_RADIUS;
+    let margin = SNOWBALL_RADIUS + 3.0 * scene.config.dx;
+    let width = scene.config.domain[2];
+    let ground = |z: f32| scene.terrain.height(at[0], z);
+    (0..12u32)
+        .map(|i| {
+            let k = i.div_ceil(2) as f32;
+            if i % 2 == 1 { k } else { -k }
+        })
+        .map(|k| at[2] + k * gap)
+        .filter(|z| (margin..=width - margin).contains(z))
+        .map(|z| [at[0], at[1] + ground(z) - ground(at[2]), z])
+        .find(|&c| recent.iter().all(|&(d, _)| dist(c, d) >= gap))
+}
+
 struct PointerState {
     /// Last point on the snow (world); None if the pointer missed the snowpack (3D).
     last: Option<[f32; 3]>,
     held: f32,
     /// Held time (s) at which the next snowball drops while the button stays down.
     next_ball: f32,
+    /// Balls dropped during this hold: (point on the snow, held time when dropped).
+    drops: Vec<([f32; 3], f32)>,
 }
 
 /// Holding the pointer down with the snowball tool drops another ball this often (s).
-const SNOWBALL_REPEAT: f32 = 1.0;
+const SNOWBALL_REPEAT: f32 = 0.5;
+/// A ball dropped less than this long ago (s) may not have rolled clear of its drop point yet;
+/// the next one goes beside it instead of merging into it.
+const SNOWBALL_CLEAR_TIME: f32 = 1.2;
 
 /// Per-frame statistics exposed to the UI.
 #[derive(Debug, Clone, Copy, Default)]
@@ -689,7 +713,12 @@ impl Simulator {
     pub fn pointer_down(&mut self, px: [f32; 2]) {
         self.wake();
         let hit = self.pick(px);
-        self.pointer = Some(PointerState { last: hit, held: 0.0, next_ball: SNOWBALL_REPEAT });
+        self.pointer = Some(PointerState {
+            last: hit,
+            held: 0.0,
+            next_ball: SNOWBALL_REPEAT,
+            drops: hit.into_iter().map(|h| (h, 0.0)).collect(),
+        });
         let Some(h) = hit else { return };
         self.mark_trigger(h);
         match self.active_tool() {
@@ -978,7 +1007,14 @@ impl Simulator {
                 (Tool::Saw, Some(last)) => self.push_cut(last, last),
                 (Tool::Snowball, Some(last)) if self.settled && p.held >= p.next_ball => {
                     p.next_ball += SNOWBALL_REPEAT;
-                    self.pending_snowballs.push(last);
+                    let held = p.held;
+                    p.drops.retain(|&(_, t)| held - t < SNOWBALL_CLEAR_TIME);
+                    if let World::Three { solver, .. } = &self.world
+                        && let Some(at) = free_ball_spot(&solver.scene, last, &p.drops)
+                    {
+                        p.drops.push((at, held));
+                        self.pending_snowballs.push(at);
+                    }
                 }
                 _ => {}
             }

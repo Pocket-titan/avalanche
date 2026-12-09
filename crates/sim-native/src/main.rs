@@ -629,6 +629,67 @@ fn snowball3(weak_p0_kpa: f32) {
     }
 }
 
+/// Explosive (3D): the app's ~1 kg surface charge at `x_frac` of the way down to the toe, then
+/// the flow statistics every 0.1 s (to tune the status classifier on).
+fn explosive3(weak_p0_kpa: f32, x_frac: f32, seconds: f32) {
+    use sim_core::Impulse;
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = Scene3Config::default();
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let (dt, terrain) = (solver.scene.dt, solver.scene.terrain.clone());
+    let mut t = 0.0;
+    let frame = (1.0 / 60.0 / dt).round().max(1.0) as u32;
+    let run = |solver: &mut Solver3, t: &mut f32, seconds: f32| {
+        let mut left = (seconds / dt).round() as u32;
+        while left > 0 {
+            let k = left.min(frame);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    run(&mut solver, &mut t, config.settle_time);
+    let (x, z) = (x_frac * terrain.x_toe, 0.5 * config.domain[2]);
+    let n = terrain.normal(x, z);
+    let total = config.total_thickness();
+    let c = [0, 1, 2].map(|k| [x, terrain.height(x, z), z][k] + n[k] * total);
+    solver.set_stats_origin(&ctx.queue, [x, z], 1);
+    let base = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_impulse(&ctx.queue, &mut enc, Impulse::explosive(c, 1.0, 3.5, 12.0));
+    ctx.queue.submit(Some(enc.finish()));
+    println!("explosive at x {x:.1} m (toe {:.1} m), weak p0 {weak_p0_kpa} kPa", terrain.x_toe);
+    println!(
+        "{:>5} {:>9} {:>6} {:>10} {:>7} {:>8} {:>9}",
+        "t", "moving kg", "rms", "released", "front", "weak %", "slab mov"
+    );
+    let steps = (seconds / 0.1).round() as u32;
+    for k in 0..=steps {
+        if k > 0 {
+            run(&mut solver, &mut t, 0.1);
+        }
+        let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+        let f = solver.flow_stats().expect("flow stats");
+        let rms = (2.0 * f.moving_kinetic / f.moving_mass.max(1.0)).sqrt();
+        println!(
+            "{:>5.1} {:>9.0} {:>6.2} {:>10.0} {:>7.1} {:>7.2}% {:>9}",
+            0.1 * k as f32,
+            f.moving_mass,
+            rms,
+            f.released_mass,
+            f.front(8),
+            100.0 * (s.weak_failed.saturating_sub(base.weak_failed)) as f32 / s.weak_alive.max(1) as f32,
+            s.slab_moving
+        );
+    }
+}
+
 /// Crack propagation speed (3D): saw a full-width band of the weak layer, then track how far
 /// the failed zone (weak-layer particles with damage ≥ 0.5) extends up- and downslope over time.
 fn crack3(weak_p0_kpa: f32, cut_len: f32) {
@@ -1297,6 +1358,10 @@ fn main() {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
         let out = args.get(i + 3).map_or("runout3", String::as_str);
         return runout3(num(1, 60.0), num(2, 40.0), out);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--explosive3") {
+        let arg = |k: usize, d: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(d);
+        return explosive3(arg(1, 15.0), arg(2, 0.3), arg(3, 8.0));
     }
     if let Some(i) = args.iter().position(|a| a == "--crack3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);

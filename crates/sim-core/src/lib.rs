@@ -396,14 +396,29 @@ struct EventState {
     weak_at_trigger: u32,
     weak_seen: u32,
     weak_grew_at: f32,
+    /// Broken-loose snow at the trigger (kg).
+    released_at_trigger: f32,
+    /// Since when the raw flow signal has disagreed with `flowing` (debounce), if it does.
+    flip_since: Option<f32>,
     status: Status,
 }
 
-/// Moving snow mass (kg) that counts as an avalanche: ~4 m³ of slab, more than a snowball pushes…
-const AVALANCHE_MASS: f32 = 1000.0;
-/// …once it slides at this rms speed (m/s). The slab settling onto a collapsed weak layer
-/// ("whumpf") moves several tonnes briefly, but at well under 1 m/s.
-const AVALANCHE_SPEED: f32 = 1.5;
+/// An avalanche starts when this much snow (kg) moves…
+const AVALANCHE_MASS: f32 = 3000.0;
+/// …at this rms speed (m/s) or faster…
+const AVALANCHE_SPEED: f32 = 1.0;
+/// …and at least this much slab has broken loose since the trigger (kg). An explosive alone
+/// throws ~9 t at 2.5 m/s for a moment but breaks only ~1.6 t loose (its crater); a released slab
+/// breaks loose tens of tonnes (`sim-native --explosive3`).
+const AVALANCHE_RELEASED: f32 = 5000.0;
+/// Once flowing, it keeps flowing while more than this much snow moves (kg)…
+const FLOWING_MASS: f32 = 1000.0;
+/// The flow signal must hold this long (s) to start an avalanche, and be gone this long to
+/// stop it, so the status doesn't flicker around the thresholds.
+const START_DELAY: f32 = 0.5;
+const STOP_DELAY: f32 = 1.5;
+/// After an avalanche stopped, a new surge only counts if this fraction of its peak moves again.
+const RESTART_FRACTION: f32 = 0.3;
 /// An avalanche has stopped once less than this fraction of its peak moving mass still moves
 /// (a little snow keeps creeping at the edges long after).
 const STOPPED_FRACTION: f32 = 0.05;
@@ -1228,7 +1243,9 @@ impl Simulator {
             solver.set_stats_origin(&self.ctx.queue, [h[0], h[2]], self.event.count + 1);
         }
         let weak = self.world.solver().stats().map_or(0, |s| s.weak_failed);
+        let released = self.flow_stats().map_or(0.0, |f| f.released_mass);
         self.event = EventState {
+            released_at_trigger: released,
             count: self.event.count + 1,
             time: self.sim_time,
             weak_at_trigger: weak,
@@ -1248,19 +1265,36 @@ impl Simulator {
             e.weak_seen = s.weak_failed;
             e.weak_grew_at = self.sim_time;
         }
-        let flowing = match flow {
+        let raw = match flow {
             Some(f) => {
-                e.peak_moving = e.peak_moving.max(f.moving_mass);
                 if e.flowing {
-                    f.moving_mass > AVALANCHE_MASS.max(STOPPED_FRACTION * e.peak_moving)
+                    f.moving_mass > FLOWING_MASS.max(STOPPED_FRACTION * e.peak_moving)
                 } else {
                     let rms = (2.0 * f.moving_kinetic / f.moving_mass.max(1.0)).sqrt();
-                    f.moving_mass > AVALANCHE_MASS && rms >= AVALANCHE_SPEED
+                    let restart = if e.avalanche { RESTART_FRACTION * e.peak_moving } else { 0.0 };
+                    f.moving_mass > AVALANCHE_MASS.max(restart)
+                        && rms >= AVALANCHE_SPEED
+                        && f.released_mass - e.released_at_trigger > AVALANCHE_RELEASED
                 }
             }
             None => s.moving_fraction() > 0.15,
         };
-        e.flowing = flowing;
+        // Debounce: switch only once the raw signal has disagreed for long enough.
+        if raw == e.flowing {
+            e.flip_since = None;
+        } else {
+            let since = *e.flip_since.get_or_insert(self.sim_time);
+            if self.sim_time - since >= if raw { START_DELAY } else { STOP_DELAY } {
+                e.flowing = raw;
+                e.flip_since = None;
+            }
+        }
+        if let Some(f) = flow
+            && e.flowing
+        {
+            e.peak_moving = e.peak_moving.max(f.moving_mass);
+        }
+        let flowing = e.flowing;
         e.avalanche |= flowing;
         let cracking = self.sim_time - e.weak_grew_at < CRACK_ACTIVE && s.weak_failed > e.weak_at_trigger;
         let fractured = match &self.world {

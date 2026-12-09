@@ -101,7 +101,7 @@
       </label>
       <label title="Width of the slope across the fall line. Wider slopes take more particles (slower).">
         <span class="row">Slope width <output id="width-value"></output></span>
-        <input id="width" type="range" min="6" max="24" step="1" value="12" />
+        <input id="width" type="range" min="6" max="24" step="1" value="15" />
       </label>
       <label>
         <span class="row">Weak layer strength <output id="weak-value"></output></span>
@@ -155,8 +155,9 @@
       <canvas id="map-canvas"></canvas>
       <div class="map-foot">
         <div class="legend" id="map-legend"></div>
-        <p class="note" id="map-note">Drag to pan, scroll to zoom, click a slope. The loader picks the patch
-          closest to 38° within the dashed circle (100 m); the rectangle is the area it loads.</p>
+        <p class="note" id="map-note">Drag to pan, scroll to zoom (out to the whole world; slope colours
+          appear once you zoom in), click a slope. The loader picks the patch closest to 38° within the
+          dashed circle (100 m); the rectangle is the area it loads.</p>
         <div class="buttons">
           <button id="map-load" disabled>Load this spot</button>
         </div>

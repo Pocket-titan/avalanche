@@ -4,8 +4,10 @@
 
 import { loadTile, toPixel, TILE } from "./terrain";
 
-const MIN_ZOOM = 10;
+const MIN_ZOOM = 2; // the whole world (the tiles go down to 0, but 2 already shows it all)
 const MAX_ZOOM = 15; // highest zoom of the Terrarium tiles
+/** Slope bands only mean something at high zoom (a pixel is ~76 m at zoom 11 at the equator). */
+const BAND_ZOOM = 11;
 /** Search radius for a location picked on the map (m): a deliberate pick, so stay close. */
 export const PICK_SEARCH = 100;
 
@@ -24,8 +26,11 @@ function toLatLon(x: number, y: number, z: number): [number, number] {
   return [lat, lon];
 }
 
-/** Shade one elevation tile: hillshade (sun from the north-west) plus slope bands. */
-function shadeTile(h: Float32Array, metresPerPixel: number): ImageData {
+/** Shade one elevation tile: hillshade (sun from the north-west) plus slope bands; zoomed out,
+ * relief is exaggerated (coarse pixels flatten it), the sea is tinted and the bands are off. */
+function shadeTile(h: Float32Array, metresPerPixel: number, zoom: number): ImageData {
+  const exaggerate = zoom >= BAND_ZOOM ? 1 : 2 ** ((BAND_ZOOM - zoom) * 0.45);
+  const bands = zoom >= BAND_ZOOM;
   const img = new ImageData(TILE, TILE);
   const at = (x: number, y: number) =>
     h[Math.min(TILE - 1, Math.max(0, y)) * TILE + Math.min(TILE - 1, Math.max(0, x))];
@@ -36,8 +41,8 @@ function shadeTile(h: Float32Array, metresPerPixel: number): ImageData {
       // One-sided at the tile edges (central differences inside), so tiles join without seams.
       const [xa, xb] = [Math.max(0, x - 1), Math.min(TILE - 1, x + 1)];
       const [ya, yb] = [Math.max(0, y - 1), Math.min(TILE - 1, y + 1)];
-      const dzdx = (at(xb, y) - at(xa, y)) / ((xb - xa) * metresPerPixel);
-      const dzdy = (at(x, yb) - at(x, ya)) / ((yb - ya) * metresPerPixel); // +y = south
+      const dzdx = (exaggerate * (at(xb, y) - at(xa, y))) / ((xb - xa) * metresPerPixel);
+      const dzdy = (exaggerate * (at(x, yb) - at(x, ya))) / ((yb - ya) * metresPerPixel); // +y = south
       const slope = Math.atan(Math.hypot(dzdx, dzdy));
       // Aspect measured like the light azimuth (clockwise from north).
       const aspect = Math.atan2(-dzdx, dzdy);
@@ -49,8 +54,13 @@ function shadeTile(h: Float32Array, metresPerPixel: number): ImageData {
       let g = 64 + 186 * shade;
       let b = 70 + 180 * shade;
       const deg = (slope * 180) / Math.PI;
-      const band = SLOPE_BANDS.find((s) => deg >= s.from && deg < s.to);
-      if (band) {
+      const band = bands ? SLOPE_BANDS.find((s) => deg >= s.from && deg < s.to) : undefined;
+      if (at(x, y) <= 0 && !bands) {
+        // Sea (and land below sea level, rare enough): flat blue-grey, for orientation.
+        r = 38;
+        g = 52;
+        b = 74;
+      } else if (band) {
         const a = 0.55;
         r = r * (1 - a) + band.color[0] * a;
         g = g * (1 - a) + band.color[1] * a;
@@ -162,7 +172,7 @@ export class SlopeMap {
       .then((h) => {
         const c = document.createElement("canvas");
         c.width = c.height = TILE;
-        c.getContext("2d")!.putImageData(shadeTile(h, mpp), 0, 0);
+        c.getContext("2d")!.putImageData(shadeTile(h, mpp, z), 0, 0);
         this.tiles.set(key, c);
         this.draw();
       })

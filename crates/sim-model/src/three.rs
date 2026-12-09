@@ -204,8 +204,9 @@ pub struct Scene3Config {
     pub snowball_shell: SnowMaterial,
 }
 
-/// Particles per spawn slot: a 16³ lattice, enough for a 1 m snowball at 6.25 cm spacing.
-pub const SPAWN_SLOT: u32 = 4096;
+/// Particles per spawn slot: a ball is sampled at ≥ its diameter / 16, so it needs at most
+/// (4π/3)·8³ ≈ 2145 particles (spawn3d.wgsl packs them without a bounding-cube lattice).
+pub const SPAWN_SLOT: u32 = 2176;
 
 impl Default for Scene3Config {
     /// Calibrated with `sim-native --pst3`: stable when untouched, releases from a
@@ -213,7 +214,7 @@ impl Default for Scene3Config {
     fn default() -> Self {
         Self {
             slope_deg: 42.0,
-            domain: [30.0, 24.0, 12.0],
+            domain: [30.0, 24.0, 15.0],
             dx: 0.25,
             ppc_axis: 2,
             // The weak zone must span ≥ 3 cells (as in 2D) or MPM's grid coupling glues the
@@ -223,7 +224,7 @@ impl Default for Scene3Config {
             debris_friction_dyn_deg: 12.0,
             debris_weakening_rate: 0.5,
             snow_type: 0.0,
-            bowl: 0.025,
+            bowl: 0.02,
             roughness: 0.15,
             weak_variability: 0.3,
             variability_scale: 3.0,
@@ -232,7 +233,9 @@ impl Default for Scene3Config {
             max_flow_speed: 12.0,
             settle_time: 2.0,
             settle_damping: 6.0,
-            spawn_slots: 3,
+            // Plenty of snowballs at once; unused slots cost memory but no compute (the solver only
+            // runs over slots used since the last reset).
+            spawn_slots: 64,
             snowball: crate::presets::SNOWBALL,
             snowball_shell: crate::presets::SNOWBALL_SHELL,
         }
@@ -458,9 +461,11 @@ mod tests {
     #[test]
     fn default_scene_is_layered_and_in_budget() {
         let s = Scene3::build(Scene3Config::default());
-        let n = s.particles.len();
-        assert!(n > 100_000 && n < 600_000, "{n} particles");
+        // Budget the snowpack: the snowball reserve after it isn't simulated until used.
         let snowpack = &s.particles[..s.spawn_start() as usize];
+        let n = snowpack.len();
+        assert!(n > 100_000 && n < 600_000, "{n} snowpack particles");
+        assert_eq!(s.particles.len() - n, (s.config.spawn_slots * SPAWN_SLOT) as usize);
         assert!(s.particles[snowpack.len()..].iter().all(|p| p.material == crate::material_id::DEAD));
         for p in snowpack.iter().step_by(97) {
             let d = s.terrain.sdf(p.x);

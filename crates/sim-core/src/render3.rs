@@ -919,7 +919,7 @@ impl Renderer3 {
         let nz = (domain[2] / TERRAIN_STEP).ceil() as u32;
         let terrain_verts = nx * nz * 6;
         let wall_verts = 4 * (domain[0].max(domain[2]) / TERRAIN_STEP).ceil() as u32 * 6;
-        let n = solver.num_particles;
+        let n = solver.active_particles(); // the unused snowball reserve is all DEAD
         self.targets(device, size);
         let t = self.targets.as_ref().unwrap();
         // One GPU timestamp pair per pass.

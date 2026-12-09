@@ -1,6 +1,9 @@
 // Snowballs picking up snow. Run once per frame while a snowball exists (Solver3::record_balls):
 //   ball_sum     per spawn slot: sum of the core particles' positions and velocities
 //   ball_spread  per slot: sum of squared distances from the centre (is the core still a ball?)
+//   ball_state   one thread per slot: centre, velocity, last radius and whether it still rolls,
+//                so the two snowpack passes below read a small plain array per ball instead of
+//                doing a dozen atomic loads per particle and ball (there can be many balls)
 //   ball_size    per slot: count the shell snow the ball carries now (its size)
 //   accrete      snowpack particles the rolling ball touches stick to it: they become "shell"
 //                snow (cohesive with the ball, but weaker than its core), so the ball grows,
@@ -33,6 +36,14 @@ struct BallParams {
 @group(0) @binding(1) var<storage, read_write> particles: array<Particle3>;
 @group(0) @binding(2) var<storage, read> materials: array<Material>;
 @group(0) @binding(3) var<storage, read_write> balls: array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read_write> state: array<BallState>;
+
+struct BallState {
+    c: vec3<f32>,
+    r_prev: f32,   // radius from last frame's carried count
+    v: vec3<f32>,
+    rolling: u32,  // an intact ball that is moving
+};
 
 const FP: f32 = 1000.0; // fixed-point scale: mm, mm/s, mm²
 const SLOT_WORDS: u32 = 10u; // must match BALL_SLOT_WORDS in solver3.rs
@@ -109,6 +120,16 @@ fn ball_spread(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
+fn ball_state(@builtin(global_invocation_id) id: vec3<u32>) {
+    let s = id.x;
+    if s >= B.slots {
+        return;
+    }
+    let bl = ball(s);
+    state[s] = BallState(bl.c, radius(atomicLoad(&balls[carried_prev(s)])), bl.v, u32(bl.rolling));
+}
+
+@compute @workgroup_size(64)
 fn ball_size(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if i >= B.spawn_start || particles[i].material != B.shell_mat {
@@ -116,10 +137,10 @@ fn ball_size(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let x = particles[i].x;
     for (var s = 0u; s < B.slots; s++) {
-        let bl = ball(s);
+        let bl = state[s];
         // Shell snow within the ball's last radius counts as carried; snow left behind in the
         // groove falls out of range as the ball rolls on.
-        if bl.rolling && distance(x, bl.c) < radius(atomicLoad(&balls[carried_prev(s)])) + 0.5 * B.gap {
+        if bl.rolling != 0u && distance(x, bl.c) < bl.r_prev + 0.5 * B.gap {
             atomicAdd(&balls[carried_now(s)], 1);
             return;
         }
@@ -148,13 +169,16 @@ fn accrete(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     for (var s = 0u; s < B.slots; s++) {
-        let bl = ball(s);
-        if !bl.rolling {
+        let bl = state[s];
+        if bl.rolling == 0u {
             continue; // resting, or broken apart: no longer a rolling ball
         }
-        let r = radius(atomicLoad(&balls[carried_now(s)]));
         let d = p.x - bl.c;
         let dist = length(d);
+        if dist > B.max_radius + B.gap {
+            continue; // far away: skip the atomic load below
+        }
+        let r = radius(atomicLoad(&balls[carried_now(s)]));
         // Only snow the ball ploughs into (ahead of it), never snow straight underneath: picking
         // that up dug the ball into its own groove and lifted snow from below.
         let ahead = dot(d, normalize(bl.v)) > 0.0;

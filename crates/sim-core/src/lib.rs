@@ -161,7 +161,12 @@ struct PointerState {
     /// Last point on the snow (world); None if the pointer missed the snowpack (3D).
     last: Option<[f32; 3]>,
     held: f32,
+    /// Held time (s) at which the next snowball drops while the button stays down.
+    next_ball: f32,
 }
+
+/// Holding the pointer down with the snowball tool drops another ball this often (s).
+const SNOWBALL_REPEAT: f32 = 1.0;
 
 /// Per-frame statistics exposed to the UI.
 #[derive(Debug, Clone, Copy, Default)]
@@ -684,7 +689,7 @@ impl Simulator {
     pub fn pointer_down(&mut self, px: [f32; 2]) {
         self.wake();
         let hit = self.pick(px);
-        self.pointer = Some(PointerState { last: hit, held: 0.0 });
+        self.pointer = Some(PointerState { last: hit, held: 0.0, next_ball: SNOWBALL_REPEAT });
         let Some(h) = hit else { return };
         self.mark_trigger(h);
         match self.active_tool() {
@@ -964,12 +969,19 @@ impl Simulator {
             self.event = EventState { count: self.event.count + 1, time: self.sim_time, ..Default::default() };
         }
 
-        // Holding the pointer still keeps cutting (2D: wider, 3D: deeper).
-        if let Some(last) = self.pointer.as_ref().and_then(|p| p.last) {
-            self.push_cut(last, last);
-        }
+        // Holding the pointer down: the saw keeps cutting (2D: wider, 3D: deeper); the snowball
+        // tool keeps dropping balls where the pointer is, one per SNOWBALL_REPEAT.
+        let tool = self.active_tool();
         if let Some(p) = &mut self.pointer {
             p.held += dt;
+            match (tool, p.last) {
+                (Tool::Saw, Some(last)) => self.push_cut(last, last),
+                (Tool::Snowball, Some(last)) if self.settled && p.held >= p.next_ball => {
+                    p.next_ball += SNOWBALL_REPEAT;
+                    self.pending_snowballs.push(last);
+                }
+                _ => {}
+            }
         }
         let queue = &self.ctx.queue;
         match &mut self.world {

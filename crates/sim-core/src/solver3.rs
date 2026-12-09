@@ -388,8 +388,10 @@ pub struct Solver3 {
     spawn_params: wgpu::Buffer,
     spawn_group: wgpu::BindGroup,
     spawn: wgpu::ComputePipeline,
-    /// Next spawn slot to (re)use.
+    /// Next spawn slot to (re)use, and how many slots have been used since the reset: passes
+    /// over the particles stop after the last used slot, so the unused reserve costs nothing.
     next_slot: std::cell::Cell<u32>,
+    slots_used: std::cell::Cell<u32>,
 
     ball_params: wgpu::Buffer,
     /// Per slot (BALL_SLOT_WORDS): core sums, carried shell counts and core spread (ball3d.wgsl).
@@ -399,8 +401,9 @@ pub struct Solver3 {
     ball_spread: wgpu::ComputePipeline,
     ball_size: wgpu::ComputePipeline,
     accrete: wgpu::ComputePipeline,
-    /// Bit per spawn slot holding a snowball; volume (m³) of a fresh ball.
-    balls_active: std::cell::Cell<u32>,
+    ball_state: wgpu::ComputePipeline,
+    /// A snowball exists; volume (m³) of a fresh ball.
+    balls_active: std::cell::Cell<bool>,
     ball_volume: std::cell::Cell<f32>,
     ball_frame: std::cell::Cell<u32>,
 
@@ -561,15 +564,16 @@ impl Solver3 {
         let ball_params = empty("ball params", size_of::<BallParams>() as u64, U::UNIFORM | U::COPY_DST);
         let balls =
             empty("balls", scene.config.spawn_slots.max(1) as u64 * BALL_SLOT_WORDS * 4, U::STORAGE | U::COPY_DST);
+        let ball_states = empty("ball state", scene.config.spawn_slots.max(1) as u64 * 32, U::STORAGE);
         let module = shader::module3(device, "ball3d.wgsl", include_str!("../shaders/ball3d.wgsl"));
         let (ball_layout, mut ball_pipes) = pipelines_for_module(
             device,
             "ball3d.wgsl",
             &module,
-            &[uniform(0), storage(1, false), storage(2, true), storage(3, false)],
-            &["ball_sum", "ball_spread", "ball_size", "accrete"],
+            &[uniform(0), storage(1, false), storage(2, true), storage(3, false), storage(4, false)],
+            &["ball_sum", "ball_spread", "ball_state", "ball_size", "accrete"],
         );
-        let ball_group = bind(device, &ball_layout, &[&ball_params, &particles, &materials, &balls]);
+        let ball_group = bind(device, &ball_layout, &[&ball_params, &particles, &materials, &balls, &ball_states]);
 
         let mut header = grid.to_vec();
         header.push(scene.config.dx.to_bits());
@@ -616,14 +620,16 @@ impl Solver3 {
             spawn_group,
             spawn: spawn.pop().unwrap(),
             next_slot: std::cell::Cell::new(0),
+            slots_used: std::cell::Cell::new(0),
             ball_params,
             balls,
             ball_group,
             accrete: ball_pipes.pop().unwrap(),
             ball_size: ball_pipes.pop().unwrap(),
+            ball_state: ball_pipes.pop().unwrap(),
             ball_spread: ball_pipes.pop().unwrap(),
             ball_sum: ball_pipes.pop().unwrap(),
-            balls_active: std::cell::Cell::new(0),
+            balls_active: std::cell::Cell::new(false),
             ball_volume: std::cell::Cell::new(0.0),
             ball_frame: std::cell::Cell::new(0),
             occupancy,
@@ -647,7 +653,7 @@ impl Solver3 {
         let timestamp_writes = timer.and_then(|t| t.compute_pass("sim"));
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mpm3d"), timestamp_writes });
-        let pg = self.num_particles.div_ceil(PARTICLE_WG);
+        let pg = self.active_particles().div_ceil(PARTICLE_WG);
         let blocks = (self.blocks[0] * self.blocks[1], self.blocks[2]);
         // Per substep: grid_update + fused g2p2g (one particle read/write per substep). The last
         // g2p2g's scatter carries over to the next frame, unless particles were edited since.
@@ -693,7 +699,7 @@ impl Solver3 {
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cut3d"), timestamp_writes: None });
         pass.set_pipeline(&self.cut);
         pass.set_bind_group(0, &self.cut_group, &[]);
-        pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
+        pass.dispatch_workgroups(self.active_particles().div_ceil(WORKGROUP), 1, 1);
     }
 
     /// Apply a trigger (explosive or load). One per submission: the parameters are a uniform.
@@ -708,7 +714,7 @@ impl Solver3 {
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("impulse3d"), timestamp_writes: None });
         pass.set_pipeline(&self.impulse);
         pass.set_bind_group(0, &self.impulse_group, &[]);
-        pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
+        pass.dispatch_workgroups(self.active_particles().div_ceil(WORKGROUP), 1, 1);
     }
 
     pub fn record_stats(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -721,7 +727,7 @@ impl Solver3 {
                 .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("stats3d"), timestamp_writes: None });
             pass.set_pipeline(&self.stats);
             pass.set_bind_group(0, &self.stats_group, &[]);
-            pass.dispatch_workgroups(self.num_particles.div_ceil(WORKGROUP), 1, 1);
+            pass.dispatch_workgroups(self.active_particles().div_ceil(WORKGROUP), 1, 1);
         }
         self.stats_readback.copy_from(encoder, &self.stats_buffer);
     }
@@ -729,8 +735,8 @@ impl Solver3 {
     /// Spawn a snowball of `radius` (m) centred at `center`, moving at `velocity` and spinning at
     /// `omega` (rad/s; `n × v / radius` makes it roll without slipping on a surface with normal n).
     /// It is made of the scene's snowball material, sampled twice as finely as the snowpack (up to
-    /// a 16³ lattice) so a 1 m ball is round. Reuses the reserved particle slots in turn; returns
-    /// false when the scene has none.
+    /// a 16³ lattice) so a 1 m ball is round. Uses the reserved particle slots in turn (the
+    /// oldest ball is replaced once all are in use); returns false when the scene has none.
     pub fn record_snowball(
         &self,
         queue: &wgpu::Queue,
@@ -747,6 +753,7 @@ impl Solver3 {
         let spacing = (0.5 * self.scene.config.dx / self.scene.config.ppc_axis as f32).max(2.0 * radius / 16.0);
         let slot = self.next_slot.get();
         self.next_slot.set((slot + 1) % slots);
+        self.slots_used.set(self.slots_used.get().max(slot + 1));
         let params = SpawnParams {
             center,
             start: self.scene.spawn_start() + slot * SPAWN_SLOT,
@@ -761,7 +768,7 @@ impl Solver3 {
         };
         queue.write_buffer(&self.spawn_params, 0, bytemuck::bytes_of(&params));
         encoder.clear_buffer(&self.balls, slot as u64 * BALL_SLOT_WORDS * 4, Some(BALL_SLOT_WORDS * 4));
-        self.balls_active.set(self.balls_active.get() | 1 << slot);
+        self.balls_active.set(true);
         self.ball_volume.set(4.0 / 3.0 * std::f32::consts::PI * radius.powi(3));
         self.grid_stale.set(true);
         let mut pass =
@@ -775,8 +782,8 @@ impl Solver3 {
     /// Snowballs pick up snow (ball3d.wgsl): snowpack snow touching a rolling ball sticks to it as
     /// shell snow, so the ball grows. Once per frame while a snowball exists; no-op otherwise.
     pub fn record_balls(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-        let slots = self.scene.config.spawn_slots;
-        if self.balls_active.get() == 0 || slots == 0 {
+        let slots = self.slots_used.get();
+        if !self.balls_active.get() || slots == 0 {
             return;
         }
         let frame = self.ball_frame.get().wrapping_add(1);
@@ -821,6 +828,8 @@ impl Solver3 {
         pass.dispatch_workgroups(reserve, 1, 1);
         pass.set_pipeline(&self.ball_spread);
         pass.dispatch_workgroups(reserve, 1, 1);
+        pass.set_pipeline(&self.ball_state);
+        pass.dispatch_workgroups(slots.div_ceil(64), 1, 1);
         pass.set_pipeline(&self.ball_size);
         pass.dispatch_workgroups(self.scene.spawn_start().div_ceil(64), 1, 1);
         pass.set_pipeline(&self.accrete);
@@ -837,7 +846,13 @@ impl Solver3 {
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("occupancy3d"), timestamp_writes: None });
         pass.set_pipeline(&self.occupancy_count);
         pass.set_bind_group(0, &self.occupancy_group, &[]);
-        pass.dispatch_workgroups(self.num_particles.div_ceil(256), 1, 1);
+        pass.dispatch_workgroups(self.active_particles().div_ceil(256), 1, 1);
+    }
+
+    /// Particles the passes need to visit: the snowpack plus the spawn slots used since the
+    /// reset (the rest of the reserve is all DEAD).
+    pub fn active_particles(&self) -> u32 {
+        (self.scene.spawn_start() + self.slots_used.get() * SPAWN_SLOT).min(self.num_particles)
     }
 
     pub fn begin_frame(&mut self) {
@@ -874,7 +889,9 @@ impl Solver3 {
 
     pub fn reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
         encoder.copy_buffer_to_buffer(&self.snapshot, 0, &self.particles, 0, self.particles.size());
-        self.balls_active.set(0);
+        self.balls_active.set(false);
+        self.slots_used.set(0);
+        self.next_slot.set(0);
         self.grid_stale.set(true);
         self.stats_readback.clear();
     }

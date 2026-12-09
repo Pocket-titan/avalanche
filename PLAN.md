@@ -540,6 +540,16 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       are cached) and the map marker uses the same aspect. Rebuilds keep the camera framing
       (zoom scales with the box). Note the gully curvature is fixed, so its rim height grows with
       width² (0.9 m at 12 m, 2.5 m at 20 m) and shades the runout under a low sun.
+- [x] Snowballs: 64 slots of 2176 particles (was 3 × 4096). spawn3d packs a ball's particles
+      without a bounding-cube lattice (stratified radius + R2-sequence directions, vol0 = V/N),
+      so a 1 m ball at the finest spacing needs ≤ 2145. Passes only run up to the last slot used
+      since the reset (`Solver3::active_particles`), so the unused reserve costs memory only
+      (~15 MB + snapshot). A per-ball state pass (`ball_state`) keeps pick-up cheap with many
+      balls. Holding the pointer with the snowball tool drops one per second; holding no longer
+      cuts with tools other than the saw (it used to dig holes).
+- [x] Defaults: slope width 15 m (≈ 500k snowpack particles at Medium, was 400k at 12 m), gully
+      2.0. Slope map zooms out to the whole world (zoom 2; relief exaggerated and sea tinted below
+      zoom 11, slope bands from zoom 11).
 - [ ] Mobile/integrated GPU testing.
 
 ---

@@ -1,7 +1,9 @@
 // Snowball: revive one reserved slot of particles (Scene3::spawn_start) as a ball of snow. Each
-// thread owns one particle of the slot: inside the ball it becomes fresh, unstrained snow moving
-// with the ball's velocity and spin; outside it is parked as DEAD (clearing an earlier ball that
-// used the slot).
+// thread owns one particle of the slot. The ball takes as many particles as fill it at the given
+// spacing, placed with a low-discrepancy sequence (stratified in radius, R2 sequence in
+// direction) so none of the slot is wasted on a bounding cube; they become fresh, unstrained
+// snow moving with the ball's velocity and spin. The rest of the slot is parked as DEAD
+// (clearing an earlier ball that used the slot).
 
 struct SpawnParams {
     center: vec3<f32>,
@@ -37,14 +39,20 @@ fn spawn(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let i = S.start + j;
-    let n = u32(ceil(2.0 * S.radius / S.spacing));
-    let cell = vec3<u32>(j % n, (j / n) % n, j / (n * n));
-    let k = j * 3u + S.seed * 7919u;
-    let jitter = (vec3<f32>(hash_u(k), hash_u(k + 1u), hash_u(k + 2u)) - 0.5) * 0.8;
-    let u = (vec3<f32>(cell) + 0.5 + jitter) * S.spacing - vec3<f32>(S.radius);
-    let inside = cell.z < n && length(u) <= S.radius;
+    let volume = 4.18879 * S.radius * S.radius * S.radius; // 4π/3 r³
+    let n = min(S.count, max(u32(round(volume / (S.spacing * S.spacing * S.spacing))), 1u));
     var p = particles[i];
-    if inside {
+    if j < n {
+        // Radius: equal-volume shells (stratified, slightly jittered); direction: R2 sequence.
+        let fj = f32(j);
+        let shell = (fj + 0.5 + 0.8 * (hash_u(j + S.seed * 7919u) - 0.5)) / f32(n);
+        let r = S.radius * pow(clamp(shell, 0.0, 1.0), 1.0 / 3.0);
+        let a = fract(0.5 + fj * 0.7548776662);
+        let b = fract(0.5 + fj * 0.5698402910);
+        let cos_t = 1.0 - 2.0 * a;
+        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+        let phi = 6.2831853 * b;
+        let u = r * vec3<f32>(sin_t * cos(phi), cos_t, sin_t * sin(phi));
         p.x = S.center + u;
         // Rigid motion: translation plus spin. The matching affine velocity C = [ω]× keeps the
         // first transfer to the grid consistent with the rotation.
@@ -52,7 +60,7 @@ fn spawn(@builtin(global_invocation_id) id: vec3<u32>) {
         p.material = S.material;
         p.damage = 0.0;
         p.alpha = materials[S.material].alpha0;
-        p.vol0 = S.spacing * S.spacing * S.spacing;
+        p.vol0 = volume / f32(n);
         let w = S.omega;
         // Column-major [ω]×: columns are ω × e_x, ω × e_y, ω × e_z.
         p.c = array<f32, 9>(0.0, w.z, -w.y, -w.z, 0.0, w.x, w.y, -w.x, 0.0);

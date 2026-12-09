@@ -523,7 +523,7 @@ impl Simulator {
 
 /// Allowed slope widths (m): narrower boxes get too few particles across, wider ones too many.
 fn clamp_width(w: f32) -> f32 {
-    if w.is_finite() { w.clamp(6.0, 24.0) } else { 12.0 }
+    if w.is_finite() { w.clamp(6.0, 24.0) } else { 15.0 }
 }
 
 fn to_dim(d: u32) -> Dim {

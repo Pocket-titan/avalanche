@@ -340,7 +340,10 @@ fn render_texture(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC: the TAA history is copied to the screen to re-present it (see `present_last`).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
         .create_view(&Default::default())
@@ -1080,5 +1083,20 @@ impl Renderer3 {
         }
         self.taa_index = 1 - self.taa_index;
         self.taa_valid = true;
+    }
+
+    /// Copy the last finished image (the latest TAA history, identical to what was presented) to
+    /// `target`. Used to re-present an unchanged frame instead of skipping it: some browsers
+    /// (Firefox) cycle through several canvas buffers, so a skipped frame can show an older one.
+    /// Check `has_last_image` first: on the web an acquired but undrawn canvas texture shows blank.
+    pub fn present_last(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture) {
+        let Some(t) = self.targets.as_ref() else { return };
+        let src = t.history[self.taa_index].texture();
+        encoder.copy_texture_to_texture(src.as_image_copy(), target.as_image_copy(), target.size());
+    }
+
+    /// There is a finished image of this size and format to re-present.
+    pub fn has_last_image(&self, size: [u32; 2], format: wgpu::TextureFormat) -> bool {
+        self.taa_valid && format == self.format && self.targets.as_ref().is_some_and(|t| t.size == size)
     }
 }

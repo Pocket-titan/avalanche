@@ -996,6 +996,7 @@ impl Simulator {
         if self.asleep && !self.render_dirty && !pending_cuts && self.taa_settle == 0 {
             self.realtime_factor = 0.0;
             self.last_substeps = 0;
+            self.present_last();
             return;
         }
         // After a change, keep drawing a few frames so temporal anti-aliasing converges.
@@ -1094,6 +1095,26 @@ impl Simulator {
         // Drive map_async callbacks on native; a no-op on WebGPU.
         let _ = self.ctx.device.poll(wgpu::PollType::Poll);
         self.frame += 1;
+    }
+
+    /// Nothing changed: present the last image again (a texture copy) rather than skip the frame.
+    /// The GPU stays essentially idle, and browsers that rotate canvas buffers (Firefox) don't
+    /// flash an older one.
+    fn present_last(&mut self) {
+        let c = self.presenter.config.clone();
+        let World::Three { renderer, .. } = &self.world else { return };
+        if !c.usage.contains(wgpu::TextureUsages::COPY_DST) || !renderer.has_last_image([c.width, c.height], c.format) {
+            return;
+        }
+        let Some(frame) = self.presenter.acquire(&self.ctx.device) else { return };
+        if frame.texture.size().width != c.width || frame.texture.format() != c.format {
+            return;
+        }
+        let mut encoder =
+            self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("re-present") });
+        renderer.present_last(&mut encoder, &frame.texture);
+        self.ctx.queue.submit(Some(encoder.finish()));
+        self.ctx.queue.present(frame);
     }
 
     /// Explosives, snowballs and the skier load (3D). One impulse per frame: its parameters are a uniform.

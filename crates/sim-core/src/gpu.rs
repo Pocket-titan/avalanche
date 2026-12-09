@@ -97,6 +97,10 @@ impl Presenter {
             config.format = srgb;
         }
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        // Copy destination too: idle frames re-present the last image by copying it.
+        if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
         surface.configure(&ctx.device, &config);
         Ok(Self { surface, config })
     }

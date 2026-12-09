@@ -207,7 +207,8 @@ async function main() {
 
   // ---- collapsible panels ----
   // Each panel collapses with its chevron. On narrow screens the controls are a bottom sheet and
-  // all panels start collapsed, so the simulation stays visible.
+  // the panels start collapsed, so the simulation stays visible. Simulation info always starts
+  // collapsed.
   const controlsEl = $("controls");
   const statsEl = $("stats");
   const plotsEl = $("plots");
@@ -226,9 +227,9 @@ async function main() {
   const setPlots = collapsible(plotsEl, $("plots-title"));
   const applyNarrow = () => {
     setControls(narrow.matches);
-    setStats(narrow.matches);
     setPlots(narrow.matches);
   };
+  setStats(true); // simulation info: always starts collapsed
   narrow.addEventListener("change", applyNarrow);
   applyNarrow();
 
@@ -305,10 +306,6 @@ async function main() {
     const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     if (!inside) help.close();
   });
-  if (!localStorage.getItem("seen-help")) {
-    localStorage.setItem("seen-help", "1");
-    help.showModal();
-  }
 
   // Always the 3D slope (the simulator was created in 3D).
   layers.loadScenario(0);

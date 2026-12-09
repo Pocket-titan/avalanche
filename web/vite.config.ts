@@ -49,6 +49,8 @@ export default defineConfig({
     // Don't let Vite's own HMR react to the generated wasm glue mid-build.
     watch: { ignored: ["**/target/**"] },
   },
+  // Relative asset paths, so the build works from any sub-path (e.g. GitHub Pages /avalanche/).
+  base: "./",
   build: { target: "es2022" },
   // `npm run build && npx vite preview` behind a quick tunnel (phone testing).
   preview: { allowedHosts: [".trycloudflare.com"] },

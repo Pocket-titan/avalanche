@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>avalanche</title>
+    <meta name="description" content="Interactive, physically based slab avalanche simulation in the browser (MLS-MPM on WebGPU)." />
+    <link rel="icon" href="./favicon.ico" sizes="48x48" />
+    <link rel="icon" type="image/png" href="./favicon-32x32.png" sizes="32x32" />
+    <link rel="icon" type="image/png" href="./icon-192.png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <script type="module" crossorigin src="./assets/index-BcwbvxS8.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DdOCyBrL.css">
+  </head>
+  <body>
+    <canvas id="sim"></canvas>
+    <div id="brush-outline" hidden></div>
+    <svg id="skier-route" aria-hidden="true"><polyline /></svg>
+    <div id="skier" hidden aria-hidden="true">⛷</div>
+
+    <div id="status" class="panel">
+      <div id="status-title">Settling…</div>
+      <div id="status-detail"></div>
+      <div id="settle-bar"><div id="settle-fill"></div></div>
+    </div>
+
+    <div id="left">
+    <aside class="panel" id="plots" aria-label="Statistics since the last reset">
+      <button class="title head" id="plots-title" aria-expanded="true" aria-controls="plots-body">
+        Statistics<span class="chev" aria-hidden="true"></span></button>
+      <div class="plots-body" id="plots-body"></div>
+    </aside>
+
+    <aside class="panel" id="stats">
+      <button class="title head" id="stats-title" aria-expanded="true" aria-controls="stats-body">
+        Simulation info<span class="chev" aria-hidden="true"></span></button>
+      <dl id="stats-body">
+        <dt>FPS</dt><dd id="fps">–</dd>
+        <dt>GPU</dt><dd id="gpu-ms">–</dd>
+        <dt>CPU</dt><dd id="cpu-ms">–</dd>
+        <dt>Particles</dt><dd id="particles">–</dd>
+        <dt>Grid</dt><dd id="grid">–</dd>
+        <dt>Cut depth</dt><dd id="cut-depth">–</dd>
+        <dt>Sim speed</dt><dd id="sim-speed">–</dd>
+        <dt>Substeps</dt><dd id="substeps">–</dd>
+        <dt>Sim time</dt><dd id="sim-time">–</dd>
+        <dt>Slab moving</dt><dd id="slab-moving">–</dd>
+        <dt>Weak layer failed</dt><dd id="weak-failed">–</dd>
+        <dt>Max speed</dt><dd id="max-speed">–</dd>
+        <dt>Adapter</dt><dd id="adapter">–</dd>
+      </dl>
+    </aside>
+    </div>
+
+    <aside class="panel" id="controls">
+      <div class="buttons keep top">
+        <button id="panel-toggle" class="icon" aria-label="Show or hide the controls" aria-expanded="true"
+          aria-controls="controls"><span class="chev" aria-hidden="true"></span></button>
+        <button id="pause" title="Space">Pause</button>
+        <button id="reset" title="R">Reset</button>
+        <button id="help" class="icon" title="How avalanches work">?</button>
+      </div>
+
+      <div class="section keep">Trigger</div>
+      <div class="buttons segmented keep" id="tools">
+        <button data-tool="0" class="active" title="Drag to saw the snowpack">Saw</button>
+        <button data-tool="1" title="Draw a route; a skier then skis it, carving a track">⛷ Skier</button>
+        <button data-tool="2" title="Click to set off a charge">💥 Explosive</button>
+        <button data-tool="3" title="Click to drop a sticky snowball that rolls down the slope">⚪ Snowball</button>
+      </div>
+      <label class="check">
+        <input id="weak-only" type="checkbox" /> Weak layer only (saw test)
+      </label>
+      <label>
+        <span class="row">Brush size <output id="brush-value"></output></span>
+        <input id="brush" type="range" min="0.05" max="0.5" step="0.01" value="0.12" />
+      </label>
+      <p class="hint" id="saw-hint">Drag to cut. Hold still to cut deeper.</p>
+      <p class="hint" id="tool-hint" hidden></p>
+
+      <div class="section" id="terrain-section">Terrain</div>
+      <div id="terrain-controls" class="terrain">
+        <label>
+          <span class="row">Slope</span>
+          <select id="terrain-source">
+            <option value="synthetic" selected>Synthetic slope</option>
+          </select>
+        </label>
+        <div id="terrain-custom" class="row2" hidden>
+          <input id="terrain-lat" type="number" step="0.0001" placeholder="Latitude" />
+          <input id="terrain-lon" type="number" step="0.0001" placeholder="Longitude" />
+        </div>
+        <label id="terrain-area-row" hidden>
+          <span class="row">Area</span>
+          <select id="terrain-area">
+            <option value="250">250 m wide (1:8)</option>
+            <option value="400" selected>400 m wide (1:13)</option>
+            <option value="800">800 m wide (1:27)</option>
+          </select>
+        </label>
+        <div class="buttons">
+          <button id="terrain-map" class="small" title="Pick a slope on a slope-angle map">🗺 Pick on map</button>
+          <button id="terrain-load" class="small" hidden>Load terrain</button>
+        </div>
+        <p class="hint" id="terrain-status"></p>
+      </div>
+
+      <div class="section">Snowpack <span class="hint">(rebuilds)</span></div>
+      <label>
+        <span class="row">Slope angle <output id="slope-value"></output></span>
+        <input id="slope" type="range" min="20" max="55" step="0.5" value="42" />
+      </label>
+      <label title="Width of the slope across the fall line. Wider slopes take more particles (slower).">
+        <span class="row">Slope width <output id="width-value"></output></span>
+        <input id="width" type="range" min="6" max="24" step="1" value="15" />
+      </label>
+      <label>
+        <span class="row">Weak layer strength <output id="weak-value"></output></span>
+        <input id="weak" type="range" min="4" max="80" step="0.5" value="15" />
+      </label>
+      <label>
+        <span class="row">Scenario</span>
+        <select id="scenario"></select>
+      </label>
+      <div id="layers" class="layers" aria-label="Snowpack layers, top to bottom"></div>
+      <button id="add-layer" class="small">+ Add layer on top</button>
+      <label id="snow-type-row" title="How released snow breaks up and flows. Dry snow shatters into fast, fluid powder; wet snow comes apart in sticky clumps and flows slowly. What releases is unchanged.">
+        <span class="row">Snow type <output id="snow-type-value"></output></span>
+        <input id="snow-type" type="range" min="-1" max="1" step="0.05" value="0" />
+      </label>
+      <label>
+        <span class="row">Resolution</span>
+        <select id="quality"></select>
+      </label>
+
+      <div class="section">View</div>
+      <label>
+        <span class="row">Colour</span>
+        <select id="color-mode">
+          <option value="0">Natural</option>
+          <option value="3">Layers</option>
+          <option value="1">Speed</option>
+          <option value="2">Damage / compaction</option>
+        </select>
+      </label>
+      <label>
+        <span class="row">Render quality <output id="render-scale-value"></output></span>
+        <select id="render-quality">
+          <option value="auto" selected>Auto (adapts to GPU)</option>
+          <option value="1.5">High</option>
+          <option value="1">Medium</option>
+          <option value="0.75">Low</option>
+        </select>
+      </label>
+      <label>
+        <span class="row">Speed <output id="speed-value"></output></span>
+        <input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" />
+      </label>
+    </aside>
+
+    <dialog id="map-dialog">
+      <div class="map-head">
+        <h2>Pick terrain</h2>
+        <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+      </div>
+      <canvas id="map-canvas"></canvas>
+      <div class="map-foot">
+        <div class="legend" id="map-legend"></div>
+        <p class="note" id="map-note">Drag to pan, scroll to zoom (out to the whole world; slope colours
+          appear once you zoom in), click a slope. The loader picks the patch closest to 38° within the
+          dashed circle (100 m); the rectangle is the area it loads.</p>
+        <div class="buttons">
+          <button id="map-load" disabled>Load this spot</button>
+        </div>
+        <p class="note">Elevation: AWS Terrain Tiles (Terrarium; sources include SRTM, EU-DEM and USGS).</p>
+      </div>
+    </dialog>
+    <dialog id="help-dialog">
+      <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+      <h2>How slab avalanches happen</h2>
+      <figure>
+        <svg viewBox="0 0 520 210" class="diagram" role="img"
+             aria-label="Cross-section of a snowpack on a slope: slab on top of a weak layer on top of the bed surface; a crack in the weak layer lets the slab release.">
+          <defs>
+            <linearGradient id="g-ground" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#6b5848" /><stop offset="1" stop-color="#3f342b" />
+            </linearGradient>
+          </defs>
+          <polygon points="0,40 520,190 520,210 0,210" fill="url(#g-ground)" />
+          <polygon points="0,22 520,172 520,190 0,40" fill="#bcc8de" />
+          <polygon points="0,10 520,160 520,172 0,22" fill="#d680c4" />
+          <polygon points="0,-30 520,120 520,160 0,10" fill="#f6f8fc" stroke="#c9d3e4" />
+          <path d="M250,84 l6,-13 l-5,-12 l7,-17" stroke="#33415c" stroke-width="2.5" fill="none" />
+          <path d="M252,89 L430,140" stroke="#e23d3d" stroke-width="3" stroke-dasharray="7 5" />
+          <text x="12" y="198" class="t">ground</text>
+          <text x="380" y="178" class="t">bed surface</text>
+          <text x="380" y="155" class="t tw">weak layer</text>
+          <text x="380" y="120" class="t td">slab</text>
+          <text x="290" y="88" class="t td">crack spreads →</text>
+          <text x="262" y="56" class="t td">crown</text>
+        </svg>
+        <figcaption>A snowpack on a slope, in cross-section. A stiff slab sits on a thin weak layer.
+          When a crack runs along the weak layer, the slab breaks off at the crown and slides.</figcaption>
+      </figure>
+      <p>Most avalanche deaths are caused by slab avalanches. You need a stiff, well-bonded layer of
+        snow (the slab) lying on top of a thin, fragile one (the weak layer). Once the weak layer
+        starts to break, the crack can run a long way, sometimes hundreds of metres, and the slab
+        above it loses its support all at once. It tears off at the top, along a line called the
+        crown, and slides down on the old snow underneath (the bed surface).</p>
+
+      <h3>Some terms</h3>
+      <dl class="terms">
+        <dt>Weak layer</dt>
+        <dd>Snow is a loose network of ice grains stuck together where they touch. In a weak layer
+          those contacts are few or small, often because the crystals are a bad shape for bonding,
+          like feathery surface hoar or angular facets. Whether a layer counts as weak depends on what's
+          on top of it. Under 20&nbsp;cm of snow it might be fine; under a metre of slab it might not
+          be.</dd>
+        <dt>Failure</dt>
+        <dd>A layer fails when the load on it (the slab, a skier, a falling cornice) is more than its
+          bonds can take. The bonds break and the layer collapses or shears. A small failure usually
+          stays small. But once the broken patch is longer than a certain critical length, the crack
+          keeps going on its own. That's the step that turns a crack into an avalanche.</dd>
+        <dt>Bonding</dt>
+        <dd>Grains are joined by small ice bridges. Over time water vapour moves to the contact points
+          and freezes there (sintering), so snow usually gets stronger as it sits, especially dense,
+          settled snow. Several things work against this: a big temperature difference through the
+          snowpack, which grows poorly bonded facets and depth hoar; heavy new snow or wind loading
+          that arrives faster than the bonds can form; warm weather or rain that melts them; and hard,
+          icy crusts that new snow can't grip.</dd>
+        <dt>Wind slab</dt>
+        <dd>Wind breaks snow crystals into small pieces and dumps them on the sheltered side of ridges
+          and in gullies. Those pieces pack tightly and bond fast, so you get a dense, stiff layer that
+          can feel hollow or chalky underfoot. Wind slabs carry cracks very well, which is why they
+          often release on a weak layer even when the surface looks harmless.</dd>
+        <dt>Persistent weak layer</dt>
+        <dd>Most weak layers in new snow gain strength within a few days. Persistent ones don't: buried
+          surface hoar, facets near the surface or around a crust, and depth hoar can stay weak for
+          weeks or the rest of the season. They're behind many of the biggest and least expected
+          avalanches, often well after the last storm.</dd>
+      </dl>
+
+      <h3>What it takes</h3>
+      <p>Three things have to come together. There has to be a slab, meaning snow that holds together
+        well enough to carry a crack (wind-packed snow is the classic case). Under it there has to be
+        a weak layer, such as buried surface hoar or sugary facets. And the slope has to be steep
+        enough: most slab avalanches start between about 30° and 45°. On gentler slopes friction holds
+        the broken slab in place. On very steep ones the snow tends to sluff off before a thick slab
+        can build up.</p>
+
+      <h3>Triggers</h3>
+      <p>A skier, a falling cornice or the weight of new snow can put enough local stress on the weak
+        layer to break it. If the broken patch grows past the critical length, the crack spreads by
+        itself. That's why people dig pits and test the snow: they cut out a column and load it in a
+        controlled way, to see whether a layer breaks (initiation) and whether the break keeps going
+        (propagation).</p>
+      <p>Avalanches can also start without anyone on the slope. A cornice (an overhang of wind-packed
+        snow on a ridge) can break off. On warm days, clumps of wet snow fall off rocks or trees and
+        roll downhill, picking up snow as they go; these are called pinwheels or roller balls. The
+        Snowball tool drops a sticky ball about 1&nbsp;m across, roughly 200&nbsp;kg, and lets it roll.</p>
+      <figure>
+        <div class="video">
+          <iframe src="https://www.youtube-nocookie.com/embed/HQfCb2MgkR0" title="Common snowpack tests"
+                  loading="lazy" allow="encrypted-media; picture-in-picture" allowfullscreen></iframe>
+        </div>
+        <figcaption>"Common snowpack tests" by Bruce Jamieson (YouTube), showing the tests described
+          below.</figcaption>
+      </figure>
+
+      <h3>Stability tests</h3>
+      <p>Each test uses a shovel and a saw to cut a column of snow free on most sides, then loads it
+        until something breaks. You note how deep the layer is, how much effort it took, and how it
+        broke. A clean, sudden fracture is a bad sign.</p>
+      <dl class="terms">
+        <dt>Shovel tilt (ST)</dt>
+        <dd>A quick check of the top 40&nbsp;cm or so, usually new snow. You cut a small column, lift it
+          on the shovel blade and tap the underside to see if a layer slides off.</dd>
+        <dt>Compression test (CT)</dt>
+        <dd>A 30&nbsp;×&nbsp;30&nbsp;cm column with the shovel blade laid on top. You tap it ten times
+          from the wrist, ten from the elbow and ten from the shoulder, and note the tap where a layer
+          breaks: <code>CT14</code> is moderate, <code>CTN</code> means nothing broke. It tells you how
+          easily a layer breaks, not whether the crack would spread.</dd>
+        <dt>Extended column test (ECT)</dt>
+        <dd>The same tapping, but on a column 90&nbsp;cm wide across the slope, tapped at one end. The
+          question is whether the break runs across the whole column. <code>ECTP12</code> means it
+          broke and ran all the way across on tap 12, which is a warning sign. <code>ECTN</code> means
+          it broke but didn't spread, and <code>ECTX</code> that it didn't break at all.</dd>
+        <dt>Propagation saw test (PST)</dt>
+        <dd>A column 30&nbsp;cm wide and about a metre long down the slope. Instead of tapping, you drag
+          a saw along the weak layer from the downhill end until the crack takes off on its own. The
+          result is written as cut length over column length plus what happened, for example
+          <code>PST 30/100 End</code>: after 30&nbsp;cm of sawing the crack ran to the end. This gives
+          the critical crack length, and it's what the saw in this simulator does.</dd>
+      </dl>
+      <figure>
+        <img src="https://tc.copernicus.org/articles/13/3353/2019/tc-13-3353-2019-f01-web.png"
+             alt="A person sawing along the weak layer at the downslope end of an isolated snow column in a pit. The slab is outlined in black, the weak layer in orange and the saw cut in red; black dots on the column face are tracking markers."
+             loading="lazy" />
+        <figcaption>A propagation saw test. The slab is outlined in black, the weak layer in orange and
+          the saw cut in red. The black dots on the column are markers used to track how the slab
+          moves. Photo: Julia Wessels, from Richter et al. (2019),
+          <a href="https://doi.org/10.5194/tc-13-3353-2019" target="_blank" rel="noopener">The Cryosphere
+          13, 3353–3366</a>, CC BY 4.0.</figcaption>
+      </figure>
+      <dl class="terms">
+        <dt>Deep tap test (DT)</dt>
+        <dd>For weak layers buried deeper than about a metre, where tapping the top of a tall column
+          doesn't reach them. You dig away the snow above the layer first and tap on what's left.</dd>
+      </dl>
+
+      <h3>Snow layers</h3>
+      <dl class="kinds" id="help-kinds"></dl>
+
+      <h3>Using the simulator</h3>
+      <ul>
+        <li>Drag across the snow to saw it, and hold still to cut deeper. Tick <b>Weak layer only</b>
+          to saw just the weak layer, like in a PST.</li>
+        <li>Lower the <b>weak layer strength</b> and shorter cuts are enough. Make it very weak and the
+          slope lets go by itself.</li>
+        <li>Try the same cut at 28° and at 42° <b>slope angle</b>. On the gentler slope the crack may
+          still spread, but the slab stays where it is.</li>
+        <li>Pick a <b>snowpack</b> scenario or build your own layers. The top layer is always drawn
+          white; weak layers are teal or blue.</li>
+        <li>Set <b>Colour</b> to <b>Damage</b> to see where snow has broken (red) or been compressed
+          (blue).</li>
+      </ul>
+      <p class="note">The snow model comes from research (a material point method with a cohesive
+        Cam-clay snow law), but it's simplified. The snow is softer than real snow, the weak layers are
+        thicker than real ones, and only the preset scenarios are calibrated. Use it to see how
+        avalanches work, not to judge a real slope.</p>
+
+      <h3>Sources</h3>
+      <ul class="sources">
+        <li>J. Kling, <a href="https://backcountryaccess.com/en-nl/blog/p/making-sense-of-snow-stability-tests"
+          target="_blank" rel="noopener">Making Sense of Snow Stability Tests and How they Fit into Tour
+          Planning</a>, Backcountry Access (2020): shovel tilt, compression and extended column tests.</li>
+        <li>B. Richter, J. Schweizer, M. W. Rotach, A. van Herwijnen,
+          <a href="https://doi.org/10.5194/tc-13-3353-2019" target="_blank" rel="noopener">Validating
+          modeled critical crack length for crack propagation in the snow cover model SNOWPACK</a>,
+          The Cryosphere 13, 3353–3366 (2019): propagation saw test photo.</li>
+        <li>B. Jamieson, <a href="https://www.youtube.com/watch?v=HQfCb2MgkR0" target="_blank"
+          rel="noopener">Common snowpack tests</a> (video).</li>
+        <li>J. Gaume et al., Dynamic anticrack propagation in snow, Nature Communications (2018): the
+          snow model this simulator is based on.</li>
+      </ul>
+    </dialog>
+
+    <div id="error" hidden></div>
+
+  </body>
+</html>

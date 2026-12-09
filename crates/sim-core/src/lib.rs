@@ -20,7 +20,7 @@ pub use render3::Camera3;
 pub use sim_model::three::{Scene3, Scene3Config};
 pub use sim_model::{Controls, Scene, SceneConfig};
 pub use solver::{CutSegment, GpuParticle, GpuStats, MAX_SEGMENTS, MOVING_SPEED, Solver, initial_particles};
-pub use solver3::{CutSegment3, GpuParticle3, Impulse, Solver3, initial_particles3};
+pub use solver3::{CutSegment3, FlowStats, GpuParticle3, Impulse, Solver3, initial_particles3};
 pub use timer::GpuTimer;
 
 /// Without GPU timestamps, substeps grow while frames are faster than this (ms, ~50 fps)…
@@ -53,6 +53,10 @@ pub enum Status {
     Cracking,
     /// A substantial part of the slab is moving.
     Avalanche,
+    /// An avalanche released since the last trigger and has come to rest.
+    Stopped,
+    /// The weak layer fractured since the last trigger, but the slab stayed put.
+    Held,
 }
 
 /// Brush for cutting with the pointer.
@@ -343,6 +347,63 @@ pub struct Simulator {
     taa_settle: u32,
     /// Simulated seconds per real second over the last frame (1 = real time).
     realtime_factor: f32,
+    /// What the snowpack did since the last trigger (status box, statistics plots).
+    event: EventState,
+}
+
+/// What happened since the last trigger (cut, explosive, snowball, skier).
+#[derive(Debug, Clone, Copy, Default)]
+struct EventState {
+    /// Triggers so far: the UI starts a new plot when it changes.
+    count: u32,
+    /// Simulated time of the trigger (s).
+    time: f32,
+    /// An avalanche was flowing at some point since the trigger, and is flowing now.
+    avalanche: bool,
+    flowing: bool,
+    /// Most snow moving at once since the trigger (kg).
+    peak_moving: f32,
+    /// Failed weak-layer particles at the trigger, and when that count last grew.
+    weak_at_trigger: u32,
+    weak_seen: u32,
+    weak_grew_at: f32,
+    status: Status,
+}
+
+/// Moving snow mass (kg) that counts as an avalanche: ~4 m³ of slab, more than a snowball pushes…
+const AVALANCHE_MASS: f32 = 1000.0;
+/// …once it slides at this rms speed (m/s). The slab settling onto a collapsed weak layer
+/// ("whumpf") moves several tonnes briefly, but at well under 1 m/s.
+const AVALANCHE_SPEED: f32 = 1.5;
+/// An avalanche has stopped once less than this fraction of its peak moving mass still moves
+/// (a little snow keeps creeping at the edges long after).
+const STOPPED_FRACTION: f32 = 0.05;
+/// The weak-layer crack counts as spreading while its failed area grew within this time (s).
+const CRACK_ACTIVE: f32 = 0.3;
+/// Weak-layer area that must fail before a trigger counts as having fractured it (m²).
+const FRACTURE_AREA: f32 = 0.5;
+/// Moving particles a distance bin needs to count towards the front (ignores a few strays).
+const FRONT_MIN: u32 = 8;
+/// Failed weak-layer particles the count must grow by to count as cracking.
+const CRACK_GROWTH: u32 = 20;
+/// Moving slab particles that count as the slab starting to slide.
+const SLAB_MOVING_MIN: u32 = 50;
+
+/// What the snowpack did since the last trigger (3D), for the statistics plots.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EventStats {
+    /// Kinetic energy of the snowpack (J).
+    pub kinetic: f32,
+    /// Snow moving faster than `MOVING_SPEED` (kg).
+    pub moving_mass: f32,
+    /// Rms speed of that moving snow (m/s).
+    pub moving_speed: f32,
+    /// Slab and bed snow broken loose (kg).
+    pub released_mass: f32,
+    /// Leading edge of the moving snow downhill of the trigger point, along its fall line (m).
+    pub front_reach: f32,
+    /// Weak-layer area failed since the trigger (m²).
+    pub fractured_area: f32,
 }
 
 /// Below this speed everywhere (m/s) the snowpack counts as quiet.
@@ -399,6 +460,7 @@ impl Simulator {
             render_dirty: true,
             taa_settle: 0,
             realtime_factor: 1.0,
+            event: EventState::default(),
         })
     }
 
@@ -454,6 +516,7 @@ impl Simulator {
         self.skier = None;
         self.pending_explosions.clear();
         self.pending_snowballs.clear();
+        self.event = EventState { count: self.event.count + 1, ..Default::default() };
         self.wake();
     }
 
@@ -620,6 +683,7 @@ impl Simulator {
         let hit = self.pick(px);
         self.pointer = Some(PointerState { last: hit, held: 0.0 });
         let Some(h) = hit else { return };
+        self.mark_trigger(h);
         match self.active_tool() {
             Tool::Saw => self.push_cut(h, h),
             // Queued until settling finishes (applied in record_triggers).
@@ -867,6 +931,7 @@ impl Simulator {
         }
         self.world.solver_mut().begin_frame();
         self.update_sleep(dt);
+        self.update_event();
         // At rest and nothing visible changed: the canvas keeps the last image, the GPU idles.
         let pending_cuts = match &self.world {
             World::Two { pending, .. } => !pending.is_empty(),
@@ -893,6 +958,7 @@ impl Simulator {
             self.sim_time = if self.settled { self.world.solver().settle_time() } else { 0.0 };
             self.accumulator = 0.0;
             self.world.clear_pending();
+            self.event = EventState { count: self.event.count + 1, time: self.sim_time, ..Default::default() };
         }
 
         // Holding the pointer still keeps cutting (2D: wider, 3D: deeper).
@@ -1052,14 +1118,113 @@ impl Simulator {
     }
 
     pub fn status(&self) -> Status {
+        if self.settled { self.event.status } else { Status::Settling }
+    }
+
+    /// Snowpack flow statistics (3D only; a few frames old).
+    pub fn flow_stats(&self) -> Option<FlowStats> {
+        match &self.world {
+            World::Three { solver, .. } => solver.flow_stats(),
+            World::Two { .. } => None,
+        }
+    }
+
+    /// What the snowpack did since the last trigger (3D only).
+    pub fn event_stats(&self) -> Option<EventStats> {
+        let f = self.flow_stats()?;
+        // Measured from an older trigger's origin (readback lag): no front yet.
+        let front_reach = if f.generation == self.event.count { f.front(FRONT_MIN) } else { 0.0 };
+        Some(EventStats {
+            kinetic: f.kinetic,
+            moving_mass: f.moving_mass,
+            moving_speed: if f.moving_mass > 1.0 { (2.0 * f.moving_kinetic / f.moving_mass).sqrt() } else { 0.0 },
+            released_mass: f.released_mass,
+            front_reach,
+            fractured_area: self.fractured_area(),
+        })
+    }
+
+    /// Triggers so far, and the simulated time of the last one (s).
+    pub fn trigger(&self) -> (u32, f32) {
+        (self.event.count, self.event.time)
+    }
+
+    /// Weak-layer area that failed since the last trigger (m², 3D).
+    pub fn fractured_area(&self) -> f32 {
+        let Some(s) = self.world.solver().stats() else { return 0.0 };
+        let failed = s.weak_failed.saturating_sub(self.event.weak_at_trigger);
+        match &self.world {
+            World::Three { solver, .. } => {
+                let c = &solver.scene.config;
+                let spacing = c.dx / c.ppc_axis as f32;
+                // Area of the failed volume spread over the (lowest) weak layer's thickness.
+                let weak = c.layers.lowest_weak().map_or(1.0, |i| c.layers.iter().nth(i).map_or(1.0, |l| l.thickness));
+                failed as f32 * spacing.powi(3) / weak.max(spacing)
+            }
+            World::Two { .. } => 0.0,
+        }
+    }
+
+    /// A new trigger at `h` (a stroke, explosive, snowball or skier): start a new event.
+    fn mark_trigger(&mut self, h: [f32; 3]) {
         if !self.settled {
-            return Status::Settling;
+            return;
         }
-        match self.world.solver().stats() {
-            Some(s) if s.moving_fraction() > 0.15 => Status::Avalanche,
-            Some(s) if s.weak_failed_fraction() > 0.01 || s.slab_moving > 0 => Status::Cracking,
-            _ => Status::Stable,
+        if let World::Three { solver, .. } = &self.world {
+            solver.set_stats_origin(&self.ctx.queue, [h[0], h[2]], self.event.count + 1);
         }
+        let weak = self.world.solver().stats().map_or(0, |s| s.weak_failed);
+        self.event = EventState {
+            count: self.event.count + 1,
+            time: self.sim_time,
+            weak_at_trigger: weak,
+            weak_seen: weak,
+            weak_grew_at: self.sim_time,
+            status: Status::Stable,
+            ..Default::default()
+        };
+    }
+
+    /// Classify what the snowpack is doing from the latest statistics.
+    fn update_event(&mut self) {
+        let Some(s) = self.world.solver().stats() else { return };
+        let flow = self.flow_stats();
+        let e = &mut self.event;
+        if s.weak_failed >= e.weak_seen + CRACK_GROWTH {
+            e.weak_seen = s.weak_failed;
+            e.weak_grew_at = self.sim_time;
+        }
+        let flowing = match flow {
+            Some(f) => {
+                e.peak_moving = e.peak_moving.max(f.moving_mass);
+                if e.flowing {
+                    f.moving_mass > AVALANCHE_MASS.max(STOPPED_FRACTION * e.peak_moving)
+                } else {
+                    let rms = (2.0 * f.moving_kinetic / f.moving_mass.max(1.0)).sqrt();
+                    f.moving_mass > AVALANCHE_MASS && rms >= AVALANCHE_SPEED
+                }
+            }
+            None => s.moving_fraction() > 0.15,
+        };
+        e.flowing = flowing;
+        e.avalanche |= flowing;
+        let cracking = self.sim_time - e.weak_grew_at < CRACK_ACTIVE && s.weak_failed > e.weak_at_trigger;
+        let fractured = match &self.world {
+            World::Three { .. } => self.fractured_area() > FRACTURE_AREA,
+            World::Two { .. } => s.weak_failed_fraction() > 0.01,
+        };
+        let e = &mut self.event;
+        e.status = if flowing {
+            Status::Avalanche
+        } else if e.avalanche {
+            Status::Stopped
+        } else if cracking || s.slab_moving > SLAB_MOVING_MIN {
+            Status::Cracking
+        } else if fractured {
+            Status::Held
+        } else {
+            Status::Stable
+        };
     }
 }
 

@@ -2,6 +2,7 @@ import init, { Simulator } from "./wasm/sim_wasm.js";
 import { LayerEditor, fillKindHelp } from "./layers";
 import { PRESETS, fetchPatch } from "./terrain";
 import { PICK_SEARCH, SLOPE_BANDS, SlopeMap } from "./map";
+import { Plots } from "./plots";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -45,6 +46,8 @@ const STATUS = [
   { title: "Stable", detail: "Drag across the snowpack to cut it. Try the teal weak layer.", cls: "" },
   { title: "Cracking…", detail: "The weak layer is failing.", cls: "cracking" },
   { title: "Avalanche!", detail: "", cls: "avalanche" },
+  { title: "Avalanche stopped", detail: "", cls: "stopped" },
+  { title: "Weak layer fractured", detail: "", cls: "cracking" },
 ];
 
 async function main() {
@@ -78,6 +81,8 @@ async function main() {
     return;
   }
   $("adapter").textContent = sim.adapterName();
+  // Dev builds: the simulator on the console, for debugging.
+  if (import.meta.env.DEV) (window as unknown as { sim: Simulator }).sim = sim;
   // ?notimer: run as on GPUs without timestamp queries (most phones).
   if (new URLSearchParams(location.search).has("notimer")) sim.disableGpuTimer();
   // Dev builds: expose the simulator for debugging from the console.
@@ -212,9 +217,13 @@ async function main() {
   };
   $("panel-toggle").addEventListener("click", () => setCollapsed(!controlsEl.classList.contains("collapsed")));
   $("stats-title").addEventListener("click", () => statsEl.classList.toggle("collapsed"));
+  const plotsEl = $("plots");
+  const plots = new Plots(plotsEl);
+  $("plots-title").addEventListener("click", () => plotsEl.classList.toggle("collapsed"));
   const applyNarrow = () => {
     setCollapsed(narrow.matches);
     statsEl.classList.toggle("collapsed", narrow.matches);
+    plotsEl.classList.toggle("collapsed", narrow.matches);
   };
   narrow.addEventListener("change", applyNarrow);
   applyNarrow();
@@ -488,6 +497,20 @@ async function main() {
     cpuMs.push(performance.now() - t0);
 
     const s = sim.stats();
+    plotsEl.hidden = s.dim !== 3;
+    if (s.dim === 3 && s.status !== 0) {
+      plots.push(s.triggerCount, {
+        t: s.simTime - s.triggerTime,
+        kinetic: s.kinetic,
+        moving: s.movingMass,
+        released: s.releasedMass,
+        area: s.fracturedArea,
+        front: s.frontReach,
+        vmax: s.maxSpeed,
+        vmean: s.movingSpeed,
+      });
+      plots.draw();
+    }
     adaptScale(s.gpuMs, dt * 1000, !s.asleep && !paused);
     const sk = sim.skierScreen();
     skierEl.hidden = sk.length === 0;
@@ -533,12 +556,24 @@ async function main() {
 
       const st = STATUS[s.status] ?? STATUS[1];
       statusTitle.textContent = st.title;
+      const tonnes = (kg: number) => `${(kg / 1000).toFixed(kg < 10000 ? 1 : 0)} t`;
+      const area = `${s.fracturedArea.toFixed(s.fracturedArea < 10 ? 1 : 0)} m²`;
       statusDetail.textContent =
-        s.status === 3
-          ? `${pct(s.slabMoving)} of the slab released · ${s.maxSpeed.toFixed(1)} m/s`
+        s.dim !== 3
+          ? s.status === 3 || s.status === 4
+            ? `${pct(s.slabMoving)} of the slab moving · ${s.maxSpeed.toFixed(1)} m/s`
+            : s.status === 2 || s.status === 5
+              ? `${pct(s.weakFailed)} of the weak layer failed`
+              : st.detail
           : s.status === 2
-            ? `${pct(s.weakFailed)} of the weak layer failed`
-            : st.detail;
+            ? `${area} of weak layer fractured so far`
+            : s.status === 3
+              ? `${tonnes(s.movingMass)} of snow moving · up to ${s.maxSpeed.toFixed(1)} m/s`
+              : s.status === 4
+                ? `${tonnes(s.releasedMass)} released · front ran ${plots.maxFront.toFixed(0)} m downhill`
+                : s.status === 5
+                  ? `${area} collapsed ("whumpf"), but the slab held`
+                  : st.detail;
       statusEl.className = `panel ${st.cls}`;
       settleBar.hidden = s.status !== 0;
       settleFill.style.width = `${(100 * s.settleProgress).toFixed(0)}%`;

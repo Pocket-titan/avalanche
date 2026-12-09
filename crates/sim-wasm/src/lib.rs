@@ -34,7 +34,8 @@ pub struct Stats {
     #[wasm_bindgen(js_name = simTime)]
     pub sim_time: f32,
     pub throttled: bool,
-    /// 0 = settling, 1 = stable, 2 = cracking, 3 = avalanche.
+    /// 0 = settling, 1 = stable, 2 = cracking, 3 = avalanche, 4 = avalanche stopped,
+    /// 5 = weak layer fractured but the slab held.
     pub status: u32,
     #[wasm_bindgen(js_name = settleProgress)]
     pub settle_progress: f32,
@@ -57,6 +58,29 @@ pub struct Stats {
     pub asleep: bool,
     /// Simulated time per real time (1 = real time).
     pub realtime: f32,
+    /// Flow statistics (3D; 0 in 2D). Kinetic energy of the snowpack (J).
+    pub kinetic: f32,
+    /// Snow moving faster than 0.5 m/s (kg).
+    #[wasm_bindgen(js_name = movingMass)]
+    pub moving_mass: f32,
+    /// Rms speed of the moving snow (m/s).
+    #[wasm_bindgen(js_name = movingSpeed)]
+    pub moving_speed: f32,
+    /// Slab and bed snow broken loose (kg).
+    #[wasm_bindgen(js_name = releasedMass)]
+    pub released_mass: f32,
+    /// Leading edge of the moving snow downhill of the last trigger point (m, horizontal along
+    /// the fall line).
+    #[wasm_bindgen(js_name = frontReach)]
+    pub front_reach: f32,
+    /// Weak-layer area failed since the last trigger (m²).
+    #[wasm_bindgen(js_name = fracturedArea)]
+    pub fractured_area: f32,
+    /// Triggers so far (changes when a new event starts) and the simulated time of the last (s).
+    #[wasm_bindgen(js_name = triggerCount)]
+    pub trigger_count: u32,
+    #[wasm_bindgen(js_name = triggerTime)]
+    pub trigger_time: f32,
 }
 
 #[wasm_bindgen]
@@ -354,6 +378,8 @@ impl Simulator {
 
     pub fn stats(&self) -> Stats {
         let s = self.inner.stats();
+        let ev = self.inner.event_stats().unwrap_or_default();
+        let (trigger_count, trigger_time) = self.inner.trigger();
         Stats {
             gpu_ms: s.gpu_ms.unwrap_or(f32::NAN),
             particles: s.particles,
@@ -375,6 +401,14 @@ impl Simulator {
             dim: if s.dim == Dim::Two { 2 } else { 3 },
             asleep: s.asleep,
             realtime: s.realtime,
+            kinetic: ev.kinetic,
+            moving_mass: ev.moving_mass,
+            moving_speed: ev.moving_speed,
+            released_mass: ev.released_mass,
+            front_reach: ev.front_reach,
+            fractured_area: ev.fractured_area,
+            trigger_count,
+            trigger_time,
         }
     }
 

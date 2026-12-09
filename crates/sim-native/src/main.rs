@@ -719,6 +719,85 @@ fn crack3(weak_p0_kpa: f32, cut_len: f32) {
     }
 }
 
+/// Flow statistics (3D): saw the weak layer across the default slope and print the GPU flow
+/// statistics the UI plots (kinetic energy, moving and released mass, front).
+fn flow3(weak_p0_kpa: f32, seconds: f32) {
+    use sim_core::CutSegment3;
+    use sim_model::three::{Scene3, Scene3Config};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let ctx = pollster::block_on(GpuContext::new(&instance, None)).expect("GPU");
+    let mut config = Scene3Config::default();
+    config.layers.set_weak_strength(weak_p0_kpa * 1e3);
+    let weak_mask = config.layers.weak_mask();
+    let mut solver = Solver3::new(&ctx.device, Scene3::build(config.clone()));
+    let (dt, terrain) = (solver.scene.dt, solver.scene.terrain.clone());
+    let mut t = 0.0;
+    let step = |solver: &mut Solver3, t: &mut f32, n: u32| {
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(50);
+            solver.set_controls(&ctx.queue, config.controls_at(*t));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            solver.record(&mut enc, k, None);
+            ctx.queue.submit(Some(enc.finish()));
+            *t += k as f32 * dt;
+            left -= k;
+        }
+    };
+    step(&mut solver, &mut t, (config.settle_time / dt).ceil() as u32);
+    let x0 = 0.4 * terrain.x_toe;
+    let d = config.domain[2];
+    let g = |z: f32| [x0, terrain.height(x0, z), z];
+    let seg = CutSegment3::new(g(0.0), g(d), 1.0, f32::INFINITY, weak_mask);
+    let mut enc = ctx.device.create_command_encoder(&Default::default());
+    solver.record_cut(&ctx.queue, &mut enc, &[seg]);
+    ctx.queue.submit(Some(enc.finish()));
+    solver.set_stats_origin(&ctx.queue, [x0, 0.5 * d], 1);
+    println!("weak p0 {weak_p0_kpa} kPa, cut at x = {x0:.1} m (toe {:.1} m)", terrain.x_toe);
+    println!(
+        "{:>6} {:>10} {:>10} {:>10} {:>8} {:>7}",
+        "t (s)", "KE (kJ)", "moving t", "released t", "front m", "max v"
+    );
+    let every = (0.1 / dt).round() as u32;
+    let mut el = 0.0;
+    while el <= seconds {
+        let s = solver.read_stats_blocking(&ctx.device, &ctx.queue);
+        let f = solver.flow_stats().unwrap_or_default();
+        println!(
+            "{el:>6.1} {:>10.2} {:>10.2} {:>10.2} {:>8.2} {:>7.2}",
+            f.kinetic * 1e-3,
+            f.moving_mass * 1e-3,
+            f.released_mass * 1e-3,
+            f.front(8),
+            s.max_speed()
+        );
+        step(&mut solver, &mut t, every);
+        el += every as f32 * dt;
+    }
+    // Cost of the statistics pass (it runs once per frame): many passes in one submission.
+    for _ in 0..3 {
+        let n = 500;
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        for _ in 0..n {
+            solver.record_stats(&mut enc);
+        }
+        ctx.queue.submit(Some(enc.finish()));
+        ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let t0 = std::time::Instant::now();
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        for _ in 0..n {
+            solver.record_stats(&mut enc);
+        }
+        ctx.queue.submit(Some(enc.finish()));
+        ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        println!(
+            "stats pass: {:.3} ms each ({} particles)",
+            t0.elapsed().as_secs_f64() * 1e3 / n as f64,
+            solver.num_particles
+        );
+    }
+}
+
 /// Headless 3D benchmark of a running avalanche: settle, saw the weak layer across the slope,
 /// let it flow, then time substeps at several moments (particle order degrades as snow moves).
 fn bench3_flow() {
@@ -881,7 +960,9 @@ fn bench_render(flow: bool) {
         });
         let view = target.create_view(&Default::default());
         // Default sun, then low and behind the slope (backlit: shows light through thin snow).
-        for (suffix, az, el) in [("-close.ppm", renderer.sun_azimuth, renderer.sun_elevation), ("-back.ppm", 200.0, 20.0)] {
+        for (suffix, az, el) in
+            [("-close.ppm", renderer.sun_azimuth, renderer.sun_elevation), ("-back.ppm", 200.0, 20.0)]
+        {
             (renderer.sun_azimuth, renderer.sun_elevation) = (az, el);
             // Enough frames for the temporal anti-aliasing to converge.
             for _ in 0..30 {
@@ -1043,7 +1124,10 @@ fn runout3(length: f32, seconds: f32, out_dir: &str) {
     let mass = |p: &sim_core::GpuParticle3| p.vol0 * densities[p.material as usize];
     let alive = |p: &sim_core::GpuParticle3| p.material != material_id::DEAD;
     // Snow extent across the slope (the box walls confine it).
-    let (z_lo, z_hi) = start[..live].iter().filter(|p| alive(p)).fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x[2]), b.max(p.x[2])));
+    let (z_lo, z_hi) = start[..live]
+        .iter()
+        .filter(|p| alive(p))
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x[2]), b.max(p.x[2])));
     let width = z_hi - z_lo + spacing;
     let bin = 0.5;
     let nbins = (length / bin).ceil() as usize;
@@ -1080,7 +1164,10 @@ fn runout3(length: f32, seconds: f32, out_dir: &str) {
                 println!("  {:.3} {:6.2} {:5.2} {}", (k as f32 + 0.5) * 0.125, b.0 / b.2 as f32, b.1 / b.2 as f32, b.3);
             }
         }
-        let moving = parts[..live].iter().filter(|p| alive(p) && (p.v[0].powi(2) + p.v[1].powi(2) + p.v[2].powi(2)) > 0.1).count();
+        let moving = parts[..live]
+            .iter()
+            .filter(|p| alive(p) && (p.v[0].powi(2) + p.v[1].powi(2) + p.v[2].powi(2)) > 0.1)
+            .count();
         frames.push((t - t0, parts));
         if t - t0 > 3.0 && moving < 50 {
             break;
@@ -1090,7 +1177,9 @@ fn runout3(length: f32, seconds: f32, out_dir: &str) {
     let released: Vec<bool> = (0..live)
         .map(|i| {
             let (a, b) = (&start[i], &end[i]);
-            alive(a) && alive(b) && ((b.x[0] - a.x[0]).powi(2) + (b.x[1] - a.x[1]).powi(2) + (b.x[2] - a.x[2]).powi(2)) > 1.0
+            alive(a)
+                && alive(b)
+                && ((b.x[0] - a.x[0]).powi(2) + (b.x[1] - a.x[1]).powi(2) + (b.x[2] - a.x[2]).powi(2)) > 1.0
         })
         .collect();
     let rel = |i: usize| released[i];
@@ -1170,9 +1259,8 @@ fn runout3(length: f32, seconds: f32, out_dir: &str) {
             }
         }
     }
-    let mut asc = format!(
-        "ncols {ncols}\nnrows {nrows}\nxllcorner 0\nyllcorner 0\ncellsize {cell}\nnodata_value -9999\n"
-    );
+    let mut asc =
+        format!("ncols {ncols}\nnrows {nrows}\nxllcorner 0\nyllcorner 0\ncellsize {cell}\nnodata_value -9999\n");
     for r in (0..nrows).rev() {
         // ESRI grids start at the top (largest y = our z).
         let row: Vec<String> = (0..ncols)
@@ -1213,6 +1301,10 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--crack3") {
         let num = |k: usize, default: f32| args.get(i + k).and_then(|s| s.parse().ok()).unwrap_or(default);
         return crack3(num(1, 15.0), num(2, 2.0));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--flow3") {
+        let num = |k: usize, d: f32| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        return flow3(num(1, 1.0), num(2, 12.0));
     }
     if args.iter().any(|a| a == "--bench3-flow") {
         return bench3_flow();

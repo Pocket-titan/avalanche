@@ -241,8 +241,81 @@ struct StatsParams {
     num_particles: u32,
     moving_speed: f32,
     reserve_start: u32,
-    _pad: u32,
+    ball_mat: u32,
+    origin: [f32; 2],
+    fall: [f32; 2],
+    generation: u32,
+    _pad: [u32; 3],
 }
+
+/// Front histogram in the flow statistics: bins of `REACH_BIN` m downhill of the trigger.
+pub const REACH_BINS: usize = 128;
+pub const REACH_BIN: f32 = 0.5;
+
+/// Flow statistics after the shared `GpuStats` in the 3D stats buffer (stats3d.wgsl).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuFlow {
+    kinetic: u32,
+    moving_mass: u32,
+    released_mass: u32,
+    generation: u32,
+    moving_kinetic: u32,
+    _pad: [u32; 3],
+    front_hist: [u32; REACH_BINS],
+}
+
+/// Snowpack flow statistics (3D), for the status and the statistics plots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlowStats {
+    /// Kinetic energy of the snowpack (J).
+    pub kinetic: f32,
+    /// Mass moving faster than `MOVING_SPEED` (kg), and its kinetic energy (J).
+    pub moving_mass: f32,
+    pub moving_kinetic: f32,
+    /// Mass of slab and bed snow broken loose (fully damaged; kg).
+    pub released_mass: f32,
+    /// The `set_stats_origin` generation the front histogram was measured from.
+    pub generation: u32,
+    /// Moving snow particles by distance downhill of the last trigger point (along its fall line).
+    pub front_hist: [u32; REACH_BINS],
+}
+
+impl Default for FlowStats {
+    fn default() -> Self {
+        Self {
+            kinetic: 0.0,
+            moving_mass: 0.0,
+            moving_kinetic: 0.0,
+            released_mass: 0.0,
+            generation: 0,
+            front_hist: [0; REACH_BINS],
+        }
+    }
+}
+
+impl FlowStats {
+    /// Leading edge of the moving snow (m downhill of the trigger): the outer edge of the
+    /// furthest bin holding at least `min` moving particles (0 if none).
+    pub fn front(&self, min: u32) -> f32 {
+        (0..REACH_BINS).rev().find(|&i| self.front_hist[i] >= min).map_or(0.0, |i| (i + 1) as f32 * REACH_BIN)
+    }
+}
+
+impl From<GpuFlow> for FlowStats {
+    fn from(g: GpuFlow) -> Self {
+        Self {
+            kinetic: g.kinetic as f32 * 0.1,
+            moving_mass: g.moving_mass as f32 * 0.1,
+            moving_kinetic: g.moving_kinetic as f32 * 0.1,
+            released_mass: g.released_mass as f32 * 0.1,
+            generation: g.generation,
+            front_hist: g.front_hist,
+        }
+    }
+}
+
+const STATS3_SIZE: u64 = (size_of::<GpuStats>() + size_of::<GpuFlow>()) as u64;
 
 const _: () = assert!(size_of::<GpuParticle3>() == 112);
 const _: () = assert!(size_of::<SpawnParams>() == 64);
@@ -302,6 +375,7 @@ pub struct Solver3 {
     cut_group: wgpu::BindGroup,
     cut: wgpu::ComputePipeline,
 
+    stats_params: wgpu::Buffer,
     stats_buffer: wgpu::Buffer,
     stats_group: wgpu::BindGroup,
     stats: wgpu::ComputePipeline,
@@ -444,10 +518,18 @@ impl Solver3 {
         let cut_group =
             bind_at(device, &cut_layout, &[(0, &cut_params), (1, &particles), (2, &segments), (15, &heightmap)]);
 
-        let stats_params =
-            StatsParams { num_particles, moving_speed: MOVING_SPEED, reserve_start: scene.spawn_start(), _pad: 0 };
-        let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM);
-        let stats_buffer = empty("stats3", size_of::<GpuStats>() as u64, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+        let stats_params = StatsParams {
+            num_particles,
+            moving_speed: MOVING_SPEED,
+            reserve_start: scene.spawn_start(),
+            ball_mat: scene.snowball_material(),
+            origin: [0.0; 2],
+            fall: [1.0, 0.0],
+            generation: 0,
+            _pad: [0; 3],
+        };
+        let stats_params = init("stats params3", bytemuck::bytes_of(&stats_params), U::UNIFORM | U::COPY_DST);
+        let stats_buffer = empty("stats3", STATS3_SIZE, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let module = shader::module3(device, "stats3d.wgsl", include_str!("../shaders/stats3d.wgsl"));
         let (stats_layout, mut stats) = pipelines_for_module(
             device,
@@ -457,7 +539,7 @@ impl Solver3 {
             &["stats_main"],
         );
         let stats_group = bind(device, &stats_layout, &[&stats_params, &particles, &materials, &stats_buffer]);
-        let stats_readback = ReadbackRing::new(device, size_of::<GpuStats>() as u64, "stats3 readback");
+        let stats_readback = ReadbackRing::new(device, STATS3_SIZE, "stats3 readback");
 
         let impulse_params = empty("impulse params", size_of::<Impulse>() as u64, U::UNIFORM | U::COPY_DST);
         let module = shader::module3(device, "impulse3d.wgsl", include_str!("../shaders/impulse3d.wgsl"));
@@ -477,7 +559,8 @@ impl Solver3 {
         let spawn_group = bind(device, &spawn_layout, &[&spawn_params, &particles, &materials]);
 
         let ball_params = empty("ball params", size_of::<BallParams>() as u64, U::UNIFORM | U::COPY_DST);
-        let balls = empty("balls", scene.config.spawn_slots.max(1) as u64 * BALL_SLOT_WORDS * 4, U::STORAGE | U::COPY_DST);
+        let balls =
+            empty("balls", scene.config.spawn_slots.max(1) as u64 * BALL_SLOT_WORDS * 4, U::STORAGE | U::COPY_DST);
         let module = shader::module3(device, "ball3d.wgsl", include_str!("../shaders/ball3d.wgsl"));
         let (ball_layout, mut ball_pipes) = pipelines_for_module(
             device,
@@ -521,6 +604,7 @@ impl Solver3 {
             segments,
             cut_group,
             cut: cut.pop().unwrap(),
+            stats_params,
             stats_buffer,
             stats_group,
             stats: stats.pop().unwrap(),
@@ -765,7 +849,23 @@ impl Solver3 {
     }
 
     pub fn stats(&self) -> Option<GpuStats> {
-        self.stats_readback.latest().map(bytemuck::pod_read_unaligned)
+        self.stats_readback.latest().map(|b| bytemuck::pod_read_unaligned(&b[..size_of::<GpuStats>()]))
+    }
+
+    pub fn flow_stats(&self) -> Option<FlowStats> {
+        self.stats_readback
+            .latest()
+            .map(|b| bytemuck::pod_read_unaligned::<GpuFlow>(&b[size_of::<GpuStats>()..STATS3_SIZE as usize]).into())
+    }
+
+    /// Measure the front from this point (x, z) on, along the fall line there.
+    /// Statistics measured from it carry `generation`.
+    pub fn set_stats_origin(&self, queue: &wgpu::Queue, origin: [f32; 2], generation: u32) {
+        let g = self.scene.terrain.gradient(origin[0], origin[1]);
+        let len = (g[0] * g[0] + g[1] * g[1]).sqrt();
+        let fall = if len > 1e-3 { [-g[0] / len, -g[1] / len] } else { [1.0, 0.0] };
+        queue.write_buffer(&self.stats_params, 16, bytemuck::cast_slice(&[origin[0], origin[1], fall[0], fall[1]]));
+        queue.write_buffer(&self.stats_params, 32, bytemuck::bytes_of(&generation));
     }
 
     pub fn save_snapshot(&self, encoder: &mut wgpu::CommandEncoder) {

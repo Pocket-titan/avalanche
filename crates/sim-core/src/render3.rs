@@ -783,7 +783,10 @@ impl Renderer3 {
                         tex(1, &history[i]),
                         tex(2, &depth),
                         tex(3, &eye_smooth),
-                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.taa_sampler) },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.taa_sampler),
+                        },
                         tex(5, &spray),
                     ],
                 })

@@ -421,7 +421,14 @@ impl RefSolver3 {
             if ctl.plastic {
                 let mat = &self.mats[q.material as usize];
                 let m_res = debris_m(mat.m_res, c, self.debris_m_dyn, self.debris_rate);
-                q.f = return_map3(q.f, &mut q.alpha, &mut q.damage, mat, m_res, self.debris_cohesion[q.material as usize]);
+                q.f = return_map3(
+                    q.f,
+                    &mut q.alpha,
+                    &mut q.damage,
+                    mat,
+                    m_res,
+                    self.debris_cohesion[q.material as usize],
+                );
             }
         }
     }

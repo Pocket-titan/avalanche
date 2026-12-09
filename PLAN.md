@@ -511,6 +511,25 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       groove): only snow ahead of the ball (forward half), 6%/frame, cap 1.6× radius, only while
       intact (core rms ≤ 0.9 r) and faster than 1.5 m/s. Core p0 38 kPa: picks up ~100 particles,
       breaks up where the slope flattens, and stops collecting once broken.
+- [x] Statistics panel + status from what happened since the last trigger. The stats pass
+      (`stats3d.wgsl`) now also sums kinetic energy, moving mass (> 0.5 m/s) and its kinetic
+      energy, released mass (fully damaged slab/bed) and a histogram of moving snow by distance
+      downhill of the trigger along its fall line (0.5 m bins; front = furthest bin with ≥ 8
+      particles, so strays don't count). Counters are gathered per workgroup first. A generation
+      number echoes which trigger origin a readback was measured from (readback lags a few
+      frames). Cost ≈ +0.05 ms per frame (stats pass 0.21 → 0.26 ms at 400k particles; it is
+      bandwidth-bound: reading fewer particle fields didn't help at a 112-byte stride).
+      The UI (`web/src/plots.ts`) plots kinetic energy, moving/released mass, fractured weak-layer
+      area, front distance and max/rms speed against simulated time since the trigger, with a
+      shared crosshair and CSV export. `sim-native --flow3 [p0] [s]` prints the same series.
+      Status: the old one was "Avalanche" while > 15% of the slab moved, else "Cracking" while
+      > 1% of the weak layer had *ever* failed, so it stuck on "Cracking X%" after every release.
+      Now per trigger: Cracking (failed count growing, or > 50 slab particles moving), Avalanche
+      (> 1 t moving at rms ≥ 1.5 m/s; ends when < 5% of the peak moving mass still moves),
+      Avalanche stopped, or Weak layer fractured (≥ 0.5 m² failed, slab held: a "whumpf"; the
+      slab settling onto the collapsed layer moves ~6 t at < 1 m/s, hence the speed condition).
+      Crack reach (distance of new weak-layer failure from the trigger) was tried and dropped:
+      measured from the start of a saw stroke it mostly showed the stroke length.
 - [ ] Mobile/integrated GPU testing.
 
 ---

@@ -6,3 +6,4 @@ web/src/wasm/
 tools/avaframe/.venv/
 tools/avaframe/out/
 pdf/
+pdf

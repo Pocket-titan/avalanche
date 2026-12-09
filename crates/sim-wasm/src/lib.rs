@@ -242,14 +242,17 @@ impl Simulator {
     /// row-major `k * nx + i`, with `i` running down the fall line and `k` across it, `spacing`
     /// metres apart on the ground. The patch is scaled uniformly (slope angles are kept) to fit
     /// the box; the box height grows to fit the relief. Rebuilds.
+    /// `width` (m) is the box's width across the slope, as `setSlopeWidth`; the patch should
+    /// have the box's aspect (`BOX_LENGTH / width`).
     #[wasm_bindgen(js_name = setRealTerrain)]
-    pub fn set_real_terrain(&mut self, heights: Vec<f32>, nx: u32, nz: u32, spacing: f32) {
+    pub fn set_real_terrain(&mut self, heights: Vec<f32>, nx: u32, nz: u32, spacing: f32, width: f32) {
         if nx < 2 || nz < 2 || heights.len() != (nx * nz) as usize || spacing.is_nan() || spacing <= 0.0 {
             log::error!("setRealTerrain: bad grid ({nx} × {nz}, {} heights, spacing {spacing})", heights.len());
             return;
         }
         let patch = sim_model::three::ElevationPatch { nx, nz, spacing, heights };
         let mut c = self.inner.config3();
+        c.domain[2] = clamp_width(width);
         let headroom = c.layers.total_thickness() + 4.0;
         let (hm, height) = patch.fit(c.domain[0], c.domain[2], 2.0, headroom);
         c.domain[1] = height.clamp(8.0, 48.0);
@@ -271,6 +274,19 @@ impl Simulator {
     #[wasm_bindgen(js_name = setSnowType)]
     pub fn set_snow_type(&mut self, t: f32) {
         self.edit(|_| {}, |c| c.snow_type = t.clamp(-1.0, 1.0));
+    }
+
+    /// Width of the slope box across the fall line (m, 3D). With real terrain, load a patch of
+    /// the new aspect with `setRealTerrain` instead. Rebuilds.
+    #[wasm_bindgen(js_name = setSlopeWidth)]
+    pub fn set_slope_width(&mut self, width: f32) {
+        self.edit(|_| {}, |c| c.domain[2] = clamp_width(width));
+    }
+
+    /// Length of the slope box down the fall line (m, 3D).
+    #[wasm_bindgen(js_name = slopeLength)]
+    pub fn slope_length(&self) -> f32 {
+        self.inner.config3().domain[0]
     }
 
     /// Cross-slope curvature of the 3D terrain (1/m; 0 = planar, > 0 = gully). Rebuilds.
@@ -503,6 +519,11 @@ impl Simulator {
         three(&mut c3);
         self.inner.set_config3(c3);
     }
+}
+
+/// Allowed slope widths (m): narrower boxes get too few particles across, wider ones too many.
+fn clamp_width(w: f32) -> f32 {
+    if w.is_finite() { w.clamp(6.0, 24.0) } else { 12.0 }
 }
 
 fn to_dim(d: u32) -> Dim {

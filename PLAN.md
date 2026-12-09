@@ -535,6 +535,11 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
       slider (fixed at 2.5, i.e. bowl 0.025 /m) or GPU pass breakdown. Plots trimmed to snow
       mass, weak layer fractured (% of the whole weak layer, since the trigger) and speed; the
       time axis now grows with every sample instead of in whole seconds.
+- [x] Slope width slider (6–24 m, the box's z extent). Synthetic slopes just widen; with real
+      terrain the patch is re-fetched with the new footprint aspect (box length / width; tiles
+      are cached) and the map marker uses the same aspect. Rebuilds keep the camera framing
+      (zoom scales with the box). Note the gully curvature is fixed, so its rim height grows with
+      width² (0.9 m at 12 m, 2.5 m at 20 m) and shades the runout under a low sun.
 - [ ] Mobile/integrated GPU testing.
 
 ---

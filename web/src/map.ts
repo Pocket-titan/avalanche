@@ -74,7 +74,8 @@ export class SlopeMap {
   private cy = 0;
   private tiles = new Map<string, HTMLCanvasElement | "loading" | "failed">();
   private marker: [number, number] | null = null; // lat, lon
-  private markerWidth = 400; // m: the area that will be loaded
+  private markerWidth = 400; // m: the area that will be loaded (along the fall line)
+  private markerAspect = 2.5; // its length / width, as the simulation box
   private drag: { x: number; y: number; moved: number } | null = null;
 
   constructor(
@@ -115,9 +116,10 @@ export class SlopeMap {
     );
   }
 
-  /** Centre the map on a location (and mark it) at the given area width (m). */
-  show(lat: number, lon: number, areaWidth: number) {
+  /** Centre the map on a location (and mark it) at the given area size (m) and aspect. */
+  show(lat: number, lon: number, areaWidth: number, aspect: number) {
     this.markerWidth = areaWidth;
+    this.markerAspect = aspect;
     this.marker = [lat, lon];
     [this.cx, this.cy] = toPixel(lat, lon, this.zoom);
     this.resize();
@@ -198,7 +200,7 @@ export class SlopeMap {
       ctx.stroke();
       ctx.setLineDash([]);
       const half = this.markerWidth / 2 / mpp;
-      ctx.strokeRect(sx - half, sy - half / 2.5, 2 * half, half / 1.25);
+      ctx.strokeRect(sx - half, sy - half / this.markerAspect, 2 * half, (2 * half) / this.markerAspect);
       ctx.fillStyle = "#fff";
       ctx.beginPath();
       ctx.arc(sx, sy, 3.5, 0, 2 * Math.PI);

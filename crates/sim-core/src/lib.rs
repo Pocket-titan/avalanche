@@ -504,8 +504,10 @@ impl Simulator {
             renderer.sun_intensity = self.sun_intensity;
         }
         if let (World::Three { camera, .. }, Some(old)) = (&mut self.world, old_cam) {
+            // Keep the orientation and the framing: zoom scales with the box (e.g. a wider slope).
             let fresh = *camera;
-            *camera = Camera3 { target: fresh.target, radius: fresh.radius, ..old };
+            let half_height = old.half_height * fresh.radius / old.radius.max(1e-3);
+            *camera = Camera3 { target: fresh.target, radius: fresh.radius, half_height, ..old };
         }
         self.sim_time = 0.0;
         self.accumulator = 0.0;

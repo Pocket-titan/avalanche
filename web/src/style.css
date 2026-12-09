@@ -17,7 +17,8 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; }
   border-radius: 8px;
   color: #dbe4f0;
 }
-#stats { top: 12px; left: 12px; min-width: 210px; max-width: 250px; }
+/* Fixed width: changing readouts (e.g. 99% → 100% of real time) mustn't resize the panel. */
+#stats { top: 12px; left: 12px; width: 256px; }
 #controls { top: 12px; right: 12px; width: 300px; display: flex; flex-direction: column; gap: 10px;
   max-height: calc(100vh - 24px); overflow-y: auto; }
 
@@ -156,11 +157,9 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 
 /* ---- Mobile ---- */
 .mobile-only { display: none; }
-#plots { bottom: 12px; left: 12px; width: 260px; max-height: calc(100vh - 336px); overflow-y: auto; }
+#plots { bottom: 12px; left: 12px; width: 256px; max-height: calc(100vh - 336px); overflow-y: auto; }
 #plots-title { cursor: pointer; }
-.plots-sub { font-weight: 400; color: #8c9bb0; font-size: 11px; }
 #plots.collapsed .plots-body { display: none; }
-#plots.collapsed .plots-sub { display: none; }
 #plots.collapsed .title { margin: 0; }
 #plots.collapsed .title::after { content: " ▸"; color: #8c9bb0; }
 .plot { margin: 0 0 5px; }
@@ -170,7 +169,8 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 .plot-value { font-variant-numeric: tabular-nums; }
 .plot-legend { flex-basis: 100%; display: flex; gap: 10px; font-size: 11px; color: #8c9bb0; }
 .plot-legend i { display: inline-block; width: 10px; height: 2px; border-radius: 1px; margin: 0 4px 3px 0; vertical-align: middle; }
-.plot canvas { display: block; width: 100%; height: 52px; touch-action: none; }
+.plot canvas { display: block; width: 100%; height: 48px; touch-action: none; }
+.plot:last-child canvas { height: 60px; } /* the shared time axis labels */
 #stats-title { cursor: pointer; }
 #stats.collapsed dl { display: none; }
 #stats.collapsed .title { margin: 0; }
@@ -190,7 +190,7 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
     max-height: 50vh;
   }
   #stats {
-    top: calc(64px + env(safe-area-inset-top)); left: 8px; min-width: 0; max-width: 60vw;
+    top: calc(64px + env(safe-area-inset-top)); left: 8px; width: min(256px, 60vw);
     padding: 6px 10px; font-size: 12px;
   }
   #controls {

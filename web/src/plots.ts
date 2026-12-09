@@ -69,8 +69,10 @@ const CHARTS: ChartDef[] = [
   },
 ];
 
-/** Plot area insets within each canvas (CSS px): room for the y labels and the x labels. */
-const PAD = { l: 30, r: 4, t: 4, b: 14 };
+/** Plot area insets within each canvas (CSS px): room for the y labels, and below the last
+ * chart for the time labels (the charts share one time axis). */
+const PAD = { l: 30, r: 4, t: 8, b: 2 };
+const X_LABELS = 12;
 /** Shortest time axis (s); after that it grows continuously with the data. */
 const MIN_SPAN = 5;
 /** Keep at most this many samples per event (older ones are thinned out). */
@@ -186,17 +188,17 @@ export class Plots {
     this.dirty = false;
     const tMax = this.tMax();
     const shown = this.hoverT !== null ? this.at(this.hoverT) : this.samples[this.samples.length - 1];
-    for (const { def, canvas, value } of this.charts) {
+    this.charts.forEach(({ def, canvas, value }, i) => {
       // Header: values at the crosshair (or the latest), in text colour; the legend carries identity.
       value.textContent = shown
         ? def.series.map((s) => fmt((shown[s.key] as number) * def.scale, def.digits)).join(" / ") +
           (this.hoverT !== null ? ` @ ${shown.t.toFixed(1)} s` : "")
         : "–";
-      this.drawChart(def, canvas, tMax);
-    }
+      this.drawChart(def, canvas, tMax, i === this.charts.length - 1);
+    });
   }
 
-  private drawChart(def: ChartDef, canvas: HTMLCanvasElement, tMax: number) {
+  private drawChart(def: ChartDef, canvas: HTMLCanvasElement, tMax: number, timeLabels: boolean) {
     const dpr = window.devicePixelRatio || 1;
     const cw = canvas.clientWidth;
     const ch = canvas.clientHeight;
@@ -207,7 +209,7 @@ export class Plots {
     const g = canvas.getContext("2d")!;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, cw, ch);
-    const pad = PAD;
+    const pad = { ...PAD, b: PAD.b + (timeLabels ? X_LABELS : 0) };
     const w = cw - pad.l - pad.r;
     const h = ch - pad.t - pad.b;
     let vMax = 0;
@@ -216,7 +218,8 @@ export class Plots {
     const X = (t: number) => pad.l + (t / tMax) * w;
     const Y = (v: number) => pad.t + h - (v / yMax) * h;
 
-    // Recessive grid: baseline, middle and top; y labels at top and middle; x labels at ends.
+    // Recessive grid: baseline, middle and top; y labels at top and middle; time labels at the
+    // ends of the last chart's axis.
     g.font = "10px system-ui, sans-serif";
     g.fillStyle = AXIS_TEXT;
     g.strokeStyle = GRID;
@@ -231,11 +234,13 @@ export class Plots {
       g.stroke();
       if (f > 0) g.fillText((f * yMax).toFixed(yMax < 0.2 ? 2 : yMax < 2 ? 1 : 0), pad.l - 4, y);
     }
-    g.textBaseline = "alphabetic";
-    g.textAlign = "left";
-    g.fillText("0 s", pad.l, ch - 2);
-    g.textAlign = "right";
-    g.fillText(`${tMax.toFixed(0)} s`, pad.l + w, ch - 2);
+    if (timeLabels) {
+      g.textBaseline = "alphabetic";
+      g.textAlign = "left";
+      g.fillText("0 s", pad.l, ch - 2);
+      g.textAlign = "right";
+      g.fillText(`${tMax.toFixed(0)} s`, pad.l + w, ch - 2);
+    }
 
     // Lines: 2 px, round joins.
     g.lineWidth = 2;

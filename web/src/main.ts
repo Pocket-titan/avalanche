@@ -309,6 +309,11 @@ async function main() {
   PRESETS.forEach((p, i) => terrainSource.add(new Option(p.name, String(i))));
   terrainSource.add(new Option("Custom coordinates…", "custom"));
   const terrainStatus = $("terrain-status");
+  /** Real terrain is loaded (vs the synthetic slope). */
+  let realTerrain = false;
+  const slopeWidth = () => Number($<HTMLInputElement>("width").value);
+  /** Box length / width: the footprint a terrain patch must have. */
+  const boxAspect = () => sim.slopeLength() / slopeWidth();
   const setRealTerrainUi = (real: boolean) => {
     $<HTMLInputElement>("slope").disabled = real;
     $("terrain-area-row").hidden = !real && terrainSource.value === "synthetic";
@@ -319,6 +324,7 @@ async function main() {
     searchRadius = undefined;
     if (terrainSource.value === "synthetic") {
       sim.clearRealTerrain();
+      realTerrain = false;
       terrainStatus.textContent = "";
       setRealTerrainUi(false);
       return;
@@ -344,14 +350,15 @@ async function main() {
     const width = Number($<HTMLSelectElement>("terrain-area").value);
     terrainStatus.textContent = "Loading elevation data…";
     try {
-      // Same footprint aspect as the box (30 m × 12 m).
-      const patch = await fetchPatch(loc, width, 2.5, searchRadius);
-      sim.setRealTerrain(patch.heights, patch.nx, patch.nz, patch.spacing);
+      // Same footprint aspect as the box (30 m long × the slope width).
+      const patch = await fetchPatch(loc, width, boxAspect(), searchRadius);
+      sim.setRealTerrain(patch.heights, patch.nx, patch.nz, patch.spacing, slopeWidth());
+      realTerrain = true;
       const faces = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(patch.aspectDeg / 45) % 8];
       const moved = patch.movedM > 1 ? ` (steepest suitable patch, ${Math.round(patch.movedM)} m from the location)` : "";
       terrainStatus.textContent =
         `Mean slope ${patch.meanSlopeDeg.toFixed(0)}°, facing ${faces}${moved}. ` +
-        `Scaled 1:${Math.round(width / 30)} into the box (angles preserved). Elevation: AWS Terrain Tiles.`;
+        `Scaled 1:${Math.round(width / sim.slopeLength())} into the box (angles preserved). Elevation: AWS Terrain Tiles.`;
     } catch (e) {
       terrainStatus.textContent = `Could not load elevation data (${e instanceof Error ? e.message : e}).`;
     }
@@ -382,7 +389,7 @@ async function main() {
     mapLoad.disabled = true;
     mapLoad.textContent = "Load this spot";
     mapDialog.showModal();
-    slopeMap.show(start.lat, start.lon, Number($<HTMLSelectElement>("terrain-area").value));
+    slopeMap.show(start.lat, start.lon, Number($<HTMLSelectElement>("terrain-area").value), boxAspect());
   });
   mapLoad.addEventListener("click", () => {
     if (!picked) return;
@@ -396,6 +403,14 @@ async function main() {
   });
   window.addEventListener("resize", () => mapDialog.open && slopeMap.resize());
   $("terrain-area").addEventListener("change", () => terrainSource.value !== "synthetic" && loadTerrain());
+  // Slope width: the synthetic slope just widens; real terrain reloads a patch of the new aspect
+  // (tiles are cached), so the map footprint and the box keep matching.
+  bindRange(
+    "width",
+    (v) => `${v.toFixed(0)} m`,
+    () => (realTerrain ? loadTerrain() : sim.setSlopeWidth(slopeWidth())),
+    250,
+  );
 
   // Trigger tools (skier, explosive and snowball are 3D only).
   let tool = 0;

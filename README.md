@@ -6,7 +6,7 @@ Interactive, physically based slab avalanche simulation in the browser. Cut the 
 a charge, send a skier or roll a snowball, and watch a crack run through the weak layer and the
 slab break away, slide and pile up. All of this runs on the GPU in real time.
 
-![The simulator mid-release: a slab sliding down a 42° slope, with live statistics](docs/screenshot.jpg)
+![The simulator mid-release: a slab breaking away on a 42° slope, with live statistics since the last reset](docs/screenshot.jpg)
 
 ## How it works
 

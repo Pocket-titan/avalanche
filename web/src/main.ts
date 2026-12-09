@@ -205,25 +205,29 @@ async function main() {
   canvas.addEventListener("pointercancel", up);
   canvas.addEventListener("pointerleave", () => (brush.hidden = true));
 
-  // ---- mobile panels ----
-  // On narrow screens the controls are a bottom sheet and the stats a one-line header; both
-  // start collapsed so the simulation stays visible. Tap ☰ / the stats title to expand.
+  // ---- collapsible panels ----
+  // Each panel collapses with its chevron. On narrow screens the controls are a bottom sheet and
+  // all panels start collapsed, so the simulation stays visible.
   const controlsEl = $("controls");
   const statsEl = $("stats");
-  const narrow = window.matchMedia("(max-width: 700px)");
-  const setCollapsed = (collapsed: boolean) => {
-    controlsEl.classList.toggle("collapsed", collapsed);
-    $("panel-toggle").setAttribute("aria-expanded", String(!collapsed));
-  };
-  $("panel-toggle").addEventListener("click", () => setCollapsed(!controlsEl.classList.contains("collapsed")));
-  $("stats-title").addEventListener("click", () => statsEl.classList.toggle("collapsed"));
   const plotsEl = $("plots");
   const plots = new Plots(plotsEl);
-  $("plots-title").addEventListener("click", () => plotsEl.classList.toggle("collapsed"));
+  const narrow = window.matchMedia("(max-width: 700px)");
+  const collapsible = (panel: HTMLElement, toggle: HTMLElement) => {
+    const set = (collapsed: boolean) => {
+      panel.classList.toggle("collapsed", collapsed);
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+    };
+    toggle.addEventListener("click", () => set(!panel.classList.contains("collapsed")));
+    return set;
+  };
+  const setControls = collapsible(controlsEl, $("panel-toggle"));
+  const setStats = collapsible(statsEl, $("stats-title"));
+  const setPlots = collapsible(plotsEl, $("plots-title"));
   const applyNarrow = () => {
-    setCollapsed(narrow.matches);
-    statsEl.classList.toggle("collapsed", narrow.matches);
-    plotsEl.classList.toggle("collapsed", narrow.matches);
+    setControls(narrow.matches);
+    setStats(narrow.matches);
+    setPlots(narrow.matches);
   };
   narrow.addEventListener("change", applyNarrow);
   applyNarrow();
@@ -454,6 +458,12 @@ async function main() {
   let last = performance.now();
   let lastUi = last;
 
+  // Plots run since the last reset; each trigger is marked. The status box is per trigger.
+  let epoch = -1;
+  let epochStart = 0;
+  let lastTrigger = -1;
+  let maxFront = 0;
+
   const tick = (now: number) => {
     const dt = (now - last) / 1000;
     last = now;
@@ -465,12 +475,22 @@ async function main() {
 
     const s = sim.stats();
     if (s.status !== 0) {
-      plots.push(s.triggerCount, {
-        t: s.simTime - s.triggerTime,
+      if (s.resetCount !== epoch) {
+        epoch = s.resetCount;
+        epochStart = s.simTime;
+        lastTrigger = s.triggerCount;
+      }
+      if (s.triggerCount !== lastTrigger) {
+        lastTrigger = s.triggerCount;
+        maxFront = 0;
+        plots.markTrigger(Math.max(0, s.triggerTime - epochStart));
+      }
+      maxFront = Math.max(maxFront, s.frontReach);
+      plots.push(epoch, {
+        t: s.simTime - epochStart,
         moving: s.movingMass,
         released: s.releasedMass,
-        fractured: s.fracturedFraction,
-        front: s.frontReach,
+        fractured: s.weakFailed,
         vmax: s.maxSpeed,
         vmean: s.movingSpeed,
       });
@@ -527,7 +547,7 @@ async function main() {
           : s.status === 3
             ? `${tonnes(s.movingMass)} of snow moving · up to ${s.maxSpeed.toFixed(1)} m/s`
             : s.status === 4
-              ? `${tonnes(s.releasedMass)} released · front ran ${plots.maxFront.toFixed(0)} m downhill`
+              ? `${tonnes(s.releasedMass)} released · front ran ${maxFront.toFixed(0)} m downhill`
               : s.status === 5
                 ? `${fractured} of the weak layer collapsed ("whumpf"), but the slab held`
                 : st.detail;

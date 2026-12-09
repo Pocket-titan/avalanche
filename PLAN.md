@@ -572,3 +572,12 @@ kick); queued while settling. Sun azimuth/elevation sliders, rotate/reset view (
   merging into it.
 - Logo (`docs/logo/avalanche3.png`, cleaned to `docs/logo/logo.png`), favicons in `web/public/`,
   logo in the README, LICENSE file.
+- Status box: "Avalanche!" needs 3 t moving at >= 1 m/s and 5 t of slab broken loose since the
+  trigger, for 0.5 s; stops after 1.5 s below the flowing threshold (`sim-native --explosive3`).
+- Statistics plots run since the last reset (or rebuild); triggers are dashed markers. The
+  status box stays per trigger.
+- Panels: statistics top-left, "Simulation info" bottom-left, both collapsible; the controls
+  collapse to their top row. All start collapsed on narrow screens.
+- Shimmer on moving snow: the grain noise and sparkle glints are fixed in world space, so moving
+  snow swept through them. Particle speed now goes into the (unused) albedo alpha and fades both
+  out on snow moving faster than ~0.2–1.5 m/s.

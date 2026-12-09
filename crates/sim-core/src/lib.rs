@@ -376,8 +376,10 @@ pub struct Simulator {
     taa_settle: u32,
     /// Simulated seconds per real second over the last frame (1 = real time).
     realtime_factor: f32,
-    /// What the snowpack did since the last trigger (status box, statistics plots).
+    /// What the snowpack did since the last trigger (status box).
     event: EventState,
+    /// Resets and rebuilds so far: the statistics plots start over when it changes.
+    resets: u32,
 }
 
 /// What happened since the last trigger (cut, explosive, snowball, skier).
@@ -506,6 +508,7 @@ impl Simulator {
             taa_settle: 0,
             realtime_factor: 1.0,
             event: EventState::default(),
+            resets: 0,
         })
     }
 
@@ -564,6 +567,7 @@ impl Simulator {
         self.pending_explosions.clear();
         self.pending_snowballs.clear();
         self.event = EventState { count: self.event.count + 1, ..Default::default() };
+        self.resets += 1;
         self.wake();
     }
 
@@ -1011,6 +1015,7 @@ impl Simulator {
             self.accumulator = 0.0;
             self.world.clear_pending();
             self.event = EventState { count: self.event.count + 1, time: self.sim_time, ..Default::default() };
+            self.resets += 1;
         }
 
         // Holding the pointer down: the saw keeps cutting (2D: wider, 3D: deeper); the snowball
@@ -1211,6 +1216,11 @@ impl Simulator {
                 s.weak_failed.saturating_sub(self.event.weak_at_trigger) as f32 / s.weak_alive.max(1) as f32
             }),
         })
+    }
+
+    /// Resets and rebuilds so far (the statistics plots start over when this changes).
+    pub fn resets(&self) -> u32 {
+        self.resets
     }
 
     /// Triggers so far, and the simulated time of the last one (s).

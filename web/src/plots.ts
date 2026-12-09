@@ -1,15 +1,14 @@
 /**
- * Statistics plots: what the snowpack did since the last trigger, as small time-series charts
+ * Statistics plots: what the snowpack did since the last reset (triggers marked), as small time-series charts
  * (snow mass, fractured weak layer, speed). Plain canvas, no dependencies.
  */
 
 export interface Sample {
-  /** Simulated seconds since the trigger. */
+  /** Simulated seconds since the reset (or since settling finished). */
   t: number;
   moving: number; // kg
   released: number; // kg
   fractured: number; // fraction of the weak layer (0–1)
-  front: number; // m downhill of the trigger (not plotted: the status reports its maximum)
   vmax: number; // m/s
   vmean: number; // m/s, rms speed of the moving snow
 }
@@ -35,6 +34,7 @@ const SERIES_COLORS = ["#338ced", "#e76624"];
 const GRID = "rgba(255, 255, 255, 0.08)";
 const AXIS_TEXT = "#8c9bb0";
 const CROSSHAIR = "rgba(255, 255, 255, 0.35)";
+const TRIGGER_LINE = "rgba(255, 255, 255, 0.3)";
 
 const CHARTS: ChartDef[] = [
   {
@@ -95,12 +95,12 @@ function fmt(v: number, digits: number) {
 
 export class Plots {
   private samples: Sample[] = [];
-  private event = -1;
+  private epoch = -1;
+  /** Times of the triggers since the reset (s, same axis as the samples). */
+  private triggers: number[] = [];
   private hoverT: number | null = null;
   private dirty = true;
   private charts: { def: ChartDef; canvas: HTMLCanvasElement; value: HTMLElement }[] = [];
-  /** Furthest the front got this event (m). */
-  maxFront = 0;
 
   constructor(private root: HTMLElement) {
     const body = root.querySelector<HTMLElement>(".plots-body")!;
@@ -141,19 +141,24 @@ export class Plots {
   }
 
   /** Feed the latest statistics (call every frame; samples by simulated time). */
-  push(event: number, s: Sample) {
-    if (event !== this.event) {
-      this.event = event;
+  push(epoch: number, s: Sample) {
+    if (epoch !== this.epoch) {
+      this.epoch = epoch;
       this.samples = [];
-      this.maxFront = 0;
+      this.triggers = [];
       this.dirty = true;
     }
     if (s.t < 0) return;
     const last = this.samples[this.samples.length - 1];
     if (last && s.t - last.t < SAMPLE_DT) return;
     this.samples.push(s);
-    this.maxFront = Math.max(this.maxFront, s.front);
     if (this.samples.length > MAX_SAMPLES) this.samples = this.samples.filter((_, i) => i % 2 === 0);
+    this.dirty = true;
+  }
+
+  /** Mark a trigger (cut, explosive, snowball, skier) at time `t` on the plots' axis. */
+  markTrigger(t: number) {
+    this.triggers.push(t);
     this.dirty = true;
   }
 
@@ -241,6 +246,19 @@ export class Plots {
       g.textAlign = "right";
       g.fillText(`${tMax.toFixed(0)} s`, pad.l + w, ch - 2);
     }
+
+    // Triggers: faint dashed verticals.
+    g.save();
+    g.strokeStyle = TRIGGER_LINE;
+    g.setLineDash([2, 3]);
+    for (const t of this.triggers) {
+      const x = Math.round(X(Math.min(t, tMax))) + 0.5;
+      g.beginPath();
+      g.moveTo(x, pad.t);
+      g.lineTo(x, pad.t + h);
+      g.stroke();
+    }
+    g.restore();
 
     // Lines: 2 px, round joins.
     g.lineWidth = 2;

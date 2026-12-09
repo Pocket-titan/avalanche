@@ -23,14 +23,17 @@
       <div id="settle-bar"><div id="settle-fill"></div></div>
     </div>
 
-    <aside class="panel" id="plots" aria-label="Statistics since the last trigger">
-      <div class="title" id="plots-title">Statistics</div>
-      <div class="plots-body"></div>
+    <div id="left">
+    <aside class="panel" id="plots" aria-label="Statistics since the last reset">
+      <button class="title head" id="plots-title" aria-expanded="true" aria-controls="plots-body">
+        Statistics<span class="chev" aria-hidden="true"></span></button>
+      <div class="plots-body" id="plots-body"></div>
     </aside>
 
     <aside class="panel" id="stats">
-      <div class="title" id="stats-title">Avalanche Simulator</div>
-      <dl>
+      <button class="title head" id="stats-title" aria-expanded="true" aria-controls="stats-body">
+        Simulation info<span class="chev" aria-hidden="true"></span></button>
+      <dl id="stats-body">
         <dt>FPS</dt><dd id="fps">–</dd>
         <dt>GPU</dt><dd id="gpu-ms">–</dd>
         <dt>CPU</dt><dd id="cpu-ms">–</dd>
@@ -46,10 +49,12 @@
         <dt>Adapter</dt><dd id="adapter">–</dd>
       </dl>
     </aside>
+    </div>
 
     <aside class="panel" id="controls">
-      <div class="buttons keep">
-        <button id="panel-toggle" class="icon mobile-only" aria-label="Show or hide the controls" aria-expanded="true">☰</button>
+      <div class="buttons keep top">
+        <button id="panel-toggle" class="icon" aria-label="Show or hide the controls" aria-expanded="true"
+          aria-controls="controls"><span class="chev" aria-hidden="true"></span></button>
         <button id="pause" title="Space">Pause</button>
         <button id="reset" title="R">Reset</button>
         <button id="help" class="icon" title="How avalanches work">?</button>

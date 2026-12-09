@@ -84,6 +84,9 @@ pub struct Stats {
     pub trigger_count: u32,
     #[wasm_bindgen(js_name = triggerTime)]
     pub trigger_time: f32,
+    /// Resets and rebuilds so far: statistics are shown since the last one.
+    #[wasm_bindgen(js_name = resetCount)]
+    pub reset_count: u32,
 }
 
 #[wasm_bindgen]
@@ -429,6 +432,7 @@ impl Simulator {
             fractured_fraction: ev.fractured_fraction,
             trigger_count,
             trigger_time,
+            reset_count: self.inner.resets(),
         }
     }
 

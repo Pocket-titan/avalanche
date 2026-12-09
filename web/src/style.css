@@ -18,7 +18,11 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; }
   color: #dbe4f0;
 }
 /* Fixed width: changing readouts (e.g. 99% → 100% of real time) mustn't resize the panel. */
-#stats { top: 12px; left: 12px; width: 256px; }
+/* Left column: statistics at the top, simulation info at the bottom. */
+#left { position: fixed; top: 12px; bottom: 12px; left: 12px; width: 256px; display: flex;
+  flex-direction: column; justify-content: space-between; gap: 12px; pointer-events: none; }
+#left > .panel { position: static; pointer-events: auto; }
+#stats { flex: none; }
 #controls { top: 12px; right: 12px; width: 300px; display: flex; flex-direction: column; gap: 10px;
   max-height: calc(100vh - 24px); overflow-y: auto; }
 
@@ -157,11 +161,23 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 
 /* ---- Mobile ---- */
 .mobile-only { display: none; }
-#plots { bottom: 12px; left: 12px; width: 256px; max-height: calc(100vh - 336px); overflow-y: auto; }
-#plots-title { cursor: pointer; }
+#plots { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 #plots.collapsed .plots-body { display: none; }
-#plots.collapsed .title { margin: 0; }
-#plots.collapsed .title::after { content: " ▸"; color: #8c9bb0; }
+
+/* Collapsible panel headers with a chevron (down = open, right = collapsed). */
+button.head { display: flex; width: 100%; justify-content: space-between; align-items: center;
+  padding: 0; background: none; border: 0; border-radius: 0; text-align: left; font: inherit;
+  font-weight: 600; color: inherit; }
+button.head:hover { background: none; color: #fff; }
+.chev::before { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 3px 3px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg); transition: transform 0.15s; }
+.head .chev { color: #8c9bb0; }
+.collapsed .chev::before { transform: rotate(-45deg); margin-bottom: 0; }
+.collapsed > .title { margin: 0; }
+#panel-toggle { display: grid; place-items: center; }
+/* The controls collapse to their top row (chevron, Pause, Reset, ?). */
+#controls.collapsed > :not(.top) { display: none; }
 .plot { margin: 0 0 5px; }
 .plot:last-child { margin-bottom: 0; }
 .plot figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 8px; font-size: 12px; }
@@ -171,10 +187,7 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
 .plot-legend i { display: inline-block; width: 10px; height: 2px; border-radius: 1px; margin: 0 4px 3px 0; vertical-align: middle; }
 .plot canvas { display: block; width: 100%; height: 48px; touch-action: none; }
 .plot:last-child canvas { height: 60px; } /* the shared time axis labels */
-#stats-title { cursor: pointer; }
 #stats.collapsed dl { display: none; }
-#stats.collapsed .title { margin: 0; }
-#stats.collapsed .title::after { content: " ▸"; color: #8c9bb0; }
 
 @media (max-width: 700px) {
   :root { font-size: 14px; }
@@ -185,20 +198,23 @@ dialog#map-dialog::backdrop { background: rgba(5, 10, 20, 0.6); }
   }
   #status-title { font-size: 14px; }
   #status-detail { font-size: 12px; }
-  #plots {
-    top: calc(104px + env(safe-area-inset-top)); bottom: auto; left: 8px; width: min(260px, 70vw);
-    max-height: 50vh;
+  #left {
+    top: calc(64px + env(safe-area-inset-top)); bottom: auto; left: 8px; width: min(260px, 70vw);
+    max-height: 50vh; justify-content: flex-start; gap: 8px;
   }
-  #stats {
-    top: calc(64px + env(safe-area-inset-top)); left: 8px; width: min(256px, 60vw);
-    padding: 6px 10px; font-size: 12px;
-  }
+  #left > .panel { padding: 6px 10px; }
+  #left button.head { min-height: 0; padding: 0; }
+  #stats dl { font-size: 12px; }
+  /* The controls are a bottom sheet: chevron up when collapsed (it opens upwards). */
+  #controls.collapsed #panel-toggle .chev::before { transform: rotate(-135deg); margin: 3px 3px 0; }
   #controls {
     top: auto; left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom));
     width: auto; max-height: 50vh; padding: 10px;
   }
-  /* Collapsed: only the top row (☰, Pause, Reset, ?) and the trigger tools stay visible. */
+  /* Collapsed: the top row and the trigger tools stay visible. */
   #controls.collapsed > :not(.keep) { display: none; }
+  #controls.collapsed > .keep { display: flex; }
+  #controls.collapsed > #tools.keep { display: grid; }
   #controls.collapsed { gap: 8px; }
   button, select { padding: 8px 10px; min-height: 38px; }
   button.small { padding: 6px 10px; min-height: 34px; }

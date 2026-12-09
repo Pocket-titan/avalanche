@@ -534,6 +534,8 @@ struct PtOut {
     @location(1) albedo: vec3<f32>,
     @location(2) eye_depth: f32,
     @location(3) @interpolate(flat) radius: f32,
+    /// 1 for snow at rest, fading to 0 for moving snow (see `composite_fs`).
+    @location(4) @interpolate(flat) still: f32,
 };
 
 /// Per-particle size factor in [0.8, 1.2] (hash of the particle index): identical spheres on a
@@ -590,6 +592,7 @@ fn pt_vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Pt
     out.pos = to_clip(p.x + (view.right * c.x + view.up * c.y + view.eye) * r);
     out.local = c;
     out.albedo = particle_albedo(p);
+    out.still = 1.0 - smoothstep(0.2, 1.5, length(p.v));
     out.eye_depth = dot(p.x - view.look_at, view.eye);
     return out;
 }
@@ -609,7 +612,8 @@ fn pt_fs(in: PtOut) -> PtFrag {
     let e = in.eye_depth + in.radius * sqrt(1.0 - r2);
     var out: PtFrag;
     out.eye_depth = e;
-    out.albedo = vec4<f32>(in.albedo, 1.0);
+    // Alpha carries stillness (the albedo target is not blended).
+    out.albedo = vec4<f32>(in.albedo, in.still);
     return out;
 }
 
@@ -810,10 +814,13 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     let de = depth_bilinear(hp);
     let e = select(smooth_depth(nearest), de.x, de.y > 0.0);
     let p = surface_point_f(hp, e);
-    // Fine grain: a little world-space noise on the normal and the albedo.
+    // Fine grain: a little world-space noise on the normal and the albedo. It is fixed in space,
+    // so moving snow would swim through it and shimmer: only snow at rest gets it.
+    let albedo_still = textureLoad(tex_albedo, nearest, 0);
+    let still = albedo_still.a;
     let grain = vec3<f32>(value_noise(p * 14.0), value_noise(p * 14.0 + 11.0), value_noise(p * 14.0 + 23.0)) - 0.5;
-    let n = normalize(surface_normal_f(hp, e) + grain * 0.12);
-    let albedo = textureLoad(tex_albedo, nearest, 0).rgb * (1.0 - 0.04 * value_noise(p * 6.0));
+    let n = normalize(surface_normal_f(hp, e) + grain * (0.12 * still));
+    let albedo = albedo_still.rgb * (1.0 - 0.04 * still * value_noise(p * 6.0));
     let ao = snow_ao(nearest, e);
 
     let vis = sun_visibility(p, n);
@@ -839,8 +846,9 @@ fn composite_fs(in: FsOut) -> @location(0) vec4<f32> {
     let h = normalize(view.light + view.eye);
     let ndh = max(dot(n, h), 0.0);
     c += view.sun * 0.25 * pow(ndh, 40.0) * vis;
+    // Glints sit in world-space cells, so on moving snow they would flicker on and off.
     if hash3(floor(p * 30.0)) > 0.997 && ndh > 0.9 && vis > 0.5 {
-        c += view.sun * 2.5 * smoothstep(0.9, 1.0, ndh);
+        c += view.sun * 2.5 * smoothstep(0.9, 1.0, ndh) * still * still;
     }
     return vec4<f32>(tonemap(c), smoothstep(0.0, 0.75, coverage));
 }
